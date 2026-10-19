@@ -27,6 +27,7 @@
 #include "grpcpp/security/server_credentials.h"
 #include "grpcpp/server_builder.h"
 #include "tpu_sync/core/controller/controller_service.h"
+#include "tpu_sync/core/controller/grpc_limits.h"
 #include "tpu_sync/core/controller/worker_registry.h"
 
 namespace tpu_raiden {
@@ -68,6 +69,7 @@ absl::Status ControllerServer::StartServer(
   std::string target_address =
       server_address.empty() ? "[::]:0" : std::string(server_address);
   grpc::ServerBuilder builder;
+  ::tpu_raiden::controller::SetControllerMessageLimits(builder);
   int selected_port = 0;
   builder.AddListeningPort(target_address, grpc::InsecureServerCredentials(),
                            &selected_port);

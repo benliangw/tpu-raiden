@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -31,6 +32,7 @@
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -79,6 +81,11 @@ std::string GeometrySignature(const tpu_sync::rpc::PoolSpecProto& pool) {
   return sig;
 }
 
+// True when a source pool names its destination pool by dst_pool_ordinal.
+bool HasPoolOrdinal(const tpu_sync::rpc::PoolSpecProto& pool) {
+  return pool.has_dst_pool_ordinal() && pool.dst_pool_ordinal() >= 0;
+}
+
 // _pool_live_segments via the shared C++ leaf primitive.
 absl::StatusOr<std::vector<PoolLiveSegment>> LiveSegments(
     const tpu_sync::rpc::PoolSpecProto& pool_proto) {
@@ -124,6 +131,11 @@ MetadataByUnit(
 
 struct TagPrecheck {
   std::vector<int32_t> selected;  // destination pool indices
+  // Pools paired by dst_pool_ordinal: per entry of `selected`, the source
+  // unit that claims the pool and that unit's own pool index. Empty when the
+  // tag pairs by position.
+  std::vector<RaidenId> claim_units;
+  std::vector<int32_t> claim_src_pools;
   int64_t src_live = 0;
   int64_t dst_live = 0;
   std::vector<PoolLiveSegment> src_segments;
@@ -156,13 +168,28 @@ using TransferPairs = std::map<
              RequestBlockRegistry::RaidenIdLess>,
     RequestBlockRegistry::RaidenIdLess>;
 
+// Head-unique owner rule: destination page `page_index` of a request-global
+// declaration lands only on the replica with ordinal page_index % group_size
+// of its destination group; the span's own destination decides whether it is
+// that replica.
+bool HeadUniqueOwner(const PoolByteSpan& span, int64_t page_index,
+                     int32_t replica_group_size) {
+  return span.dst_unit_ordinal % replica_group_size ==
+         page_index % replica_group_size;
+}
+
 // Re-bases one strided request-global span (one head slice repeated per
 // token) to its destination page. The span must lie inside one destination
-// page, so a page-aligned clip drops it whole or keeps it whole.
+// page, so a page-aligned clip drops it whole or keeps it whole. Under a
+// replica group size above one, a span that is not its page's owner is
+// dropped and its bytes counted in `tag_dedup_bytes`.
 absl::Status RebaseStridedGlobalSpan(const PoolByteSpan& span,
                                      const RaidenId& unit, int64_t tag_skip,
-                                     int64_t dst_live, int64_t* tag_global_end,
+                                     int64_t dst_live,
+                                     int32_t replica_group_size,
+                                     int64_t* tag_global_end,
                                      int64_t* tag_clipped_bytes,
+                                     int64_t* tag_dedup_bytes,
                                      std::vector<PoolByteSpan>* out) {
   if (span.src_stride_bytes <= 0 || span.dst_stride_bytes <= 0) {
     return absl::InvalidArgumentError(
@@ -187,6 +214,12 @@ absl::Status RebaseStridedGlobalSpan(const PoolByteSpan& span,
   PoolByteSpan strided_span = span;
   strided_span.dst_block_index = (span.dst_offset_bytes - tag_skip) / dst_live;
   strided_span.dst_offset_bytes = in_page;
+  if (replica_group_size > 1 &&
+      !HeadUniqueOwner(span, strided_span.dst_block_index,
+                       replica_group_size)) {
+    *tag_dedup_bytes += span.size_bytes * span.count;
+    return absl::OkStatus();
+  }
   out->push_back(strided_span);
   return absl::OkStatus();
 }
@@ -194,10 +227,13 @@ absl::Status RebaseStridedGlobalSpan(const PoolByteSpan& span,
 // Splits one plain request-global span at destination page boundaries, after
 // the page-aligned `tag_skip` clip: a span wholly below the cut is dropped
 // (its source bytes are never read), a straddling span is trimmed, and
-// survivors re-base into the clipped space.
+// survivors re-base into the clipped space. Under a replica group size above
+// one, the pieces whose page this span's destination does not own are
+// dropped and counted in `tag_dedup_bytes`.
 void SplitPlainGlobalSpan(const PoolByteSpan& span, int64_t tag_skip,
-                          int64_t dst_live, int64_t* tag_global_end,
-                          int64_t* tag_clipped_bytes,
+                          int64_t dst_live, int32_t replica_group_size,
+                          int64_t* tag_global_end, int64_t* tag_clipped_bytes,
+                          int64_t* tag_dedup_bytes,
                           std::vector<PoolByteSpan>* out) {
   *tag_global_end =
       std::max(*tag_global_end, span.dst_offset_bytes + span.size_bytes);
@@ -217,6 +253,14 @@ void SplitPlainGlobalSpan(const PoolByteSpan& span, int64_t tag_skip,
     const int64_t page_index = global_offset / dst_live;
     const int64_t in_page = global_offset % dst_live;
     const int64_t take = std::min(remaining, dst_live - in_page);
+    if (replica_group_size > 1 &&
+        !HeadUniqueOwner(span, page_index, replica_group_size)) {
+      *tag_dedup_bytes += take;
+      global_offset += take;
+      src_offset += take;
+      remaining -= take;
+      continue;
+    }
     PoolByteSpan split_span;
     split_span.src_block_ordinal = span.src_block_ordinal;
     split_span.src_offset_bytes = src_offset;
@@ -240,14 +284,24 @@ void SplitPlainGlobalSpan(const PoolByteSpan& span, int64_t tag_skip,
 // in-page offsets are unchanged and only page indices shift.
 // `declared` then points at the rewritten registrations, which `storage`
 // owns.
+// A replica group size above one applies the head-unique owner rule to the
+// request-global declarations: `tag_head_unique` reports whether the tag
+// carried any, and `tag_dedup_bytes` the declared bytes dropped by the rule.
+// A tag mixing page-indexed and request-global declarations is refused
+// under the rule, since page-indexed spans keep per-destination coverage.
 absl::Status SplitGlobalSpaceSpans(const std::string& plan_tag,
                                    int64_t tag_skip, int64_t dst_live,
+                                   int32_t replica_group_size,
                                    DeclaredSpans* declared,
                                    std::vector<PoolSpanRegistration>* storage,
-                                   int64_t* tag_clipped_bytes) {
+                                   int64_t* tag_clipped_bytes,
+                                   int64_t* tag_dedup_bytes,
+                                   bool* tag_head_unique) {
   storage->reserve(declared->size());
   DeclaredSpans converted;
   int64_t tag_global_end = 0;
+  bool saw_page_indexed = false;
+  bool saw_global = false;
   for (const auto& [unit, entry] : *declared) {
     if (entry->dst_space_version == 0) {
       if (tag_skip > 0) {
@@ -256,9 +310,11 @@ absl::Status SplitGlobalSpaceSpans(const std::string& plan_tag,
             "(dst_space_version=1) declarations for tag ",
             PyStrRepr(plan_tag), " (declared by ", PythonRepr(unit), ")"));
       }
+      saw_page_indexed = true;
       converted.emplace_back(unit, entry);
       continue;
     }
+    saw_global = true;
     PoolSpanRegistration split_entry = *entry;
     split_entry.spans.clear();
     split_entry.dst_space_version = 0;
@@ -269,9 +325,19 @@ absl::Status SplitGlobalSpaceSpans(const std::string& plan_tag,
             "(declared by ",
             PythonRepr(unit), ")"));
       }
+      if (replica_group_size > 1 && span.dst_unit_ordinal < 0) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Head-unique transfer requires every global-space byte span of "
+            "tag ",
+            PyStrRepr(plan_tag),
+            " to be routed to one destination unit (dst_unit_ordinal >= 0); "
+            "a replicated span was declared by ",
+            PythonRepr(unit)));
+      }
       if (span.count > 1) {
         absl::Status status = RebaseStridedGlobalSpan(
-            span, unit, tag_skip, dst_live, &tag_global_end, tag_clipped_bytes,
+            span, unit, tag_skip, dst_live, replica_group_size,
+            &tag_global_end, tag_clipped_bytes, tag_dedup_bytes,
             &split_entry.spans);
         if (!status.ok()) return status;
         continue;
@@ -282,11 +348,19 @@ absl::Status SplitGlobalSpaceSpans(const std::string& plan_tag,
             "(declared by ",
             PythonRepr(unit), ")"));
       }
-      SplitPlainGlobalSpan(span, tag_skip, dst_live, &tag_global_end,
-                           tag_clipped_bytes, &split_entry.spans);
+      SplitPlainGlobalSpan(span, tag_skip, dst_live, replica_group_size,
+                           &tag_global_end, tag_clipped_bytes, tag_dedup_bytes,
+                           &split_entry.spans);
     }
     storage->push_back(std::move(split_entry));
     converted.emplace_back(unit, &storage->back());
+  }
+  *tag_head_unique = replica_group_size > 1 && saw_global;
+  if (*tag_head_unique && saw_page_indexed) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Head-unique transfer of tag ", PyStrRepr(plan_tag),
+        " mixes page-indexed (dst_space_version=0) and global-space "
+        "(dst_space_version=1) declarations"));
   }
   if (tag_skip > 0 && tag_skip >= tag_global_end) {
     return absl::InvalidArgumentError(absl::StrCat(
@@ -308,11 +382,19 @@ absl::Status SplitGlobalSpaceSpans(const std::string& plan_tag,
 // destinations it reaches.
 // On success `extents` holds the covered byte prefix of each destination
 // block.
-absl::Status ValidateSpanCoverage(const DeclaredSpans& declared,
-                                  const std::string& plan_tag, size_t num_dst,
-                                  size_t num_dst_blocks, int64_t src_live,
-                                  int64_t dst_live, int64_t tag_clipped_bytes,
-                                  std::vector<int64_t>* extents) {
+// A replica group size above one (a head-unique tag) validates coverage
+// per destination group instead: the group's members together cover each
+// destination block exactly once, one member per block, the member named
+// by the owner rule. `block_indices_by_dst` and `extents_by_dst` then hold
+// each destination's own blocks (indices into the group's block list) and
+// their extents, in block order; both stay empty otherwise.
+absl::Status ValidateSpanCoverage(
+    const DeclaredSpans& declared, const std::string& plan_tag,
+    size_t num_dst, size_t num_dst_blocks, int64_t src_live, int64_t dst_live,
+    int64_t tag_clipped_bytes, int32_t replica_group_size,
+    std::vector<int64_t>* extents,
+    std::vector<std::vector<size_t>>* block_indices_by_dst,
+    std::vector<std::vector<int64_t>>* extents_by_dst) {
   std::vector<std::vector<std::vector<std::pair<int64_t, int64_t>>>>
       coverage_by_dst(num_dst,
                       std::vector<std::vector<std::pair<int64_t, int64_t>>>(
@@ -375,21 +457,58 @@ absl::Status ValidateSpanCoverage(const DeclaredSpans& declared,
       }
     }
   }
-  for (size_t d = 0; d < num_dst; ++d) {
+  // A destination group is one unit for a replicated tag and
+  // replica_group_size consecutive units for a head-unique tag.
+  const size_t group_size = static_cast<size_t>(replica_group_size);
+  const size_t num_groups = num_dst / group_size;
+  block_indices_by_dst->clear();
+  extents_by_dst->clear();
+  if (group_size > 1) {
+    block_indices_by_dst->resize(num_dst);
+    extents_by_dst->resize(num_dst);
+  }
+  for (size_t g = 0; g < num_groups; ++g) {
     // Single-destination plans keep the historical error strings; the
     // destination suffix appears only for multi-destination plans.
     const std::string dst_suffix =
-        num_dst > 1 ? absl::StrCat(" at destination unit ", d) : "";
+        group_size > 1  ? absl::StrCat(" at destination group ", g)
+        : num_dst > 1   ? absl::StrCat(" at destination unit ", g)
+                        : "";
     std::vector<int64_t> dst_extents;
     for (size_t index = 0; index < num_dst_blocks; ++index) {
-      std::vector<std::pair<int64_t, int64_t>>& intervals =
-          coverage_by_dst[d][index];
+      std::vector<std::pair<int64_t, int64_t>> intervals;
+      size_t owners = 0;
+      size_t owner = 0;
+      for (size_t member = 0; member < group_size; ++member) {
+        const size_t d = g * group_size + member;
+        const auto& own = coverage_by_dst[d][index];
+        if (own.empty()) continue;
+        ++owners;
+        owner = d;
+        intervals.insert(intervals.end(), own.begin(), own.end());
+      }
       std::sort(intervals.begin(), intervals.end());
       if (intervals.empty()) {
         return absl::InvalidArgumentError(
             absl::StrCat("Destination block index ", index,
                          " has no declared coverage for tag ",
                          PyStrRepr(plan_tag), dst_suffix));
+      }
+      if (group_size > 1) {
+        if (owners != 1) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Head-unique destination block index ", index, " of tag ",
+              PyStrRepr(plan_tag), " is covered by ", owners,
+              " replicas of destination group ", g,
+              "; one replica lands each page"));
+        }
+        if (owner % group_size != index % group_size) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Head-unique destination block index ", index, " of tag ",
+              PyStrRepr(plan_tag), " lands on replica ", owner % group_size,
+              " of destination group ", g, "; the owner rule names replica ",
+              index % group_size));
+        }
       }
       int64_t covered_until = 0;
       for (const auto& [start, end] : intervals) {
@@ -410,16 +529,26 @@ absl::Status ValidateSpanCoverage(const DeclaredSpans& declared,
             " live bytes; only the final block may be partial", dst_suffix));
       }
       dst_extents.push_back(covered_until);
+      if (group_size > 1) {
+        (*block_indices_by_dst)[owner].push_back(index);
+        (*extents_by_dst)[owner].push_back(covered_until);
+      }
     }
-    if (d == 0) {
+    if (g == 0) {
       *extents = std::move(dst_extents);
     } else if (dst_extents != *extents) {
       // One extent vector per group travels to every receiver; sharded
       // destinations must therefore cover the same byte prefix of every
       // destination block (true for head-split caches by construction).
+      if (group_size > 1) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Destination groups must share uniform coverage extents for tag ",
+            PyStrRepr(plan_tag), "; destination group ", g,
+            " differs from destination group 0"));
+      }
       return absl::InvalidArgumentError(absl::StrCat(
           "Destination units must share uniform coverage extents for tag ",
-          PyStrRepr(plan_tag), "; destination unit ", d,
+          PyStrRepr(plan_tag), "; destination unit ", g,
           " differs from destination unit 0"));
     }
   }
@@ -435,12 +564,14 @@ absl::Status ValidateSpanCoverage(const DeclaredSpans& declared,
                      ", clipped=", tag_clipped_bytes));
   }
   {
-    // Every destination covers extent_sum bytes; replicated spans are
-    // counted once in covered_total but reach all num_dst destinations.
+    // Every destination group covers extent_sum bytes; replicated spans are
+    // counted once in covered_total but reach all num_dst destinations
+    // (a head-unique tag admits none).
     int64_t extent_sum = 0;
     for (int64_t extent : *extents) extent_sum += extent;
-    if (static_cast<int64_t>(num_dst) * extent_sum !=
-        covered_total + static_cast<int64_t>(num_dst - 1) * replicated_total) {
+    if (static_cast<int64_t>(num_groups) * extent_sum !=
+        covered_total +
+            static_cast<int64_t>(num_groups - 1) * replicated_total) {
       return absl::InternalError("byte coverage accounting failed");
     }
   }
@@ -606,6 +737,17 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
   if (dst_ids.empty()) {
     return absl::InvalidArgumentError("dst_device_block_ids must not be empty");
   }
+  const int32_t replica_group_size = request.dst_replica_group_size;
+  if (replica_group_size <= 0) {
+    return absl::InvalidArgumentError(
+        "dst_replica_group_size must be positive");
+  }
+  if (replica_group_size > 1 &&
+      request.dst_units.size() % static_cast<size_t>(replica_group_size)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "dst_replica_group_size ", replica_group_size, " must divide the ",
+        request.dst_units.size(), " destination units"));
+  }
   for (int64_t block_id : dst_ids) {
     if (block_id < 0) {
       return absl::InvalidArgumentError(
@@ -694,12 +836,89 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
     for (int i = 0; i < src_pools.size(); ++i) {
       by_tag[src_pools.Get(i).tag()].push_back(i);
     }
+  }
+  // A tag's source pools pair with the destination's either by position
+  // (every source unit registers all of the tag's pools) or by
+  // dst_pool_ordinal (each source unit, e.g. a pipeline stage, registers a
+  // subset). One mode per tag, over every pool of every source unit.
+  absl::flat_hash_set<std::string> ordinal_tags;
+  {
+    absl::flat_hash_map<std::string, std::pair<bool, RaidenId>> tag_mode;
+    for (const RaidenId& src_unit : request.src_units) {
+      const auto& src_pools = src_by_unit.at(src_unit)->pools();
+      for (const auto& [tag, src_indices] : src_pools_by_tag.at(src_unit)) {
+        size_t with_ordinal = 0;
+        for (int32_t idx : src_indices) {
+          if (HasPoolOrdinal(src_pools.Get(idx))) ++with_ordinal;
+        }
+        if (with_ordinal != 0 && with_ordinal != src_indices.size()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Pools tagged ", PyStrRepr(tag), " at ", PythonRepr(src_unit),
+              " mix dst_pool_ordinal and positional pairing"));
+        }
+        const bool ordinal = with_ordinal != 0;
+        auto [it, inserted] =
+            tag_mode.emplace(tag, std::make_pair(ordinal, src_unit));
+        if (!inserted && it->second.first != ordinal) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Source units pair pools tagged ", PyStrRepr(tag),
+              " both by dst_pool_ordinal and by position: ",
+              PythonRepr(it->second.first ? it->second.second : src_unit),
+              " sets ordinals, ",
+              PythonRepr(it->second.first ? src_unit : it->second.second),
+              " does not"));
+        }
+      }
+    }
+    for (const auto& [tag, mode] : tag_mode) {
+      if (mode.first) ordinal_tags.insert(tag);
+    }
+  }
+  // Ordinal-paired tags: per destination pool of the tag (by position), the
+  // claiming source unit and its pool index.
+  absl::flat_hash_map<std::string,
+                      std::vector<std::optional<std::pair<RaidenId, int32_t>>>>
+      ordinal_claims;
+  for (const RaidenId& src_unit : request.src_units) {
+    const auto& src_pools = src_by_unit.at(src_unit)->pools();
+    const auto& by_tag = src_pools_by_tag.at(src_unit);
     for (const auto& [tag, src_indices] : by_tag) {
       auto dst_it = dst_pools_by_tag.find(tag);
       // A source tag the destination lacks is simply not transferable
       // (a pipeline-parallel destination stage holds a layer subset too);
       // requesting it fails below with "do not match any registered pool".
       if (dst_it == dst_pools_by_tag.end()) continue;
+      if (ordinal_tags.contains(tag)) {
+        auto& claims = ordinal_claims[tag];
+        claims.resize(dst_it->second.size());
+        for (int32_t idx : src_indices) {
+          const auto& src_pool = src_pools.Get(idx);
+          const int32_t ordinal = src_pool.dst_pool_ordinal();
+          if (ordinal >= static_cast<int32_t>(dst_it->second.size())) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Pool tagged ", PyStrRepr(tag), " at ", PythonRepr(src_unit),
+                " names dst_pool_ordinal ", ordinal, "; the destination has ",
+                dst_it->second.size(), " pools with that tag"));
+          }
+          if (src_pool.dtype_tag() !=
+              dst_meta.pools(dst_it->second[ordinal]).dtype_tag()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Canonical pool manifest mismatch between source and "
+                "destination for ",
+                PythonRepr(src_unit), " at tag ", PyStrRepr(tag),
+                " pool ordinal ", ordinal));
+          }
+          if (claims[ordinal].has_value()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Destination pool ordinal ", ordinal, " of tag ",
+                PyStrRepr(tag), " is claimed by both ",
+                PythonRepr(claims[ordinal]->first), " and ",
+                PythonRepr(src_unit)));
+          }
+          claims[ordinal] = std::make_pair(src_unit, idx);
+        }
+        continue;
+      }
       bool matches = dst_it->second.size() == src_indices.size();
       for (size_t k = 0; matches && k < src_indices.size(); ++k) {
         matches = src_pools.Get(src_indices[k]).dtype_tag() ==
@@ -754,6 +973,13 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
     for (const RaidenId& src_unit : request.src_units) {
       const auto& src_pools = src_by_unit.at(src_unit)->pools();
       for (const auto& [tag, src_indices] : src_pools_by_tag.at(src_unit)) {
+        if (ordinal_tags.contains(tag)) {
+          // Each unit holds its own subset of the tag's pools; their
+          // geometry is checked pool by pool against the tag's single live
+          // size and live-region map below.
+          tag_reference_unit.emplace(tag, src_unit);
+          continue;
+        }
         std::vector<std::string> geometry;
         geometry.reserve(src_indices.size());
         for (int32_t idx : src_indices) {
@@ -923,10 +1149,29 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
           "No source unit registers pools for tag ", PyStrRepr(plan_tag)));
     }
     const RaidenId& src_reference_unit = ref_it->second;
-    const std::vector<int32_t>& src_selected =
-        src_pools_by_tag.at(src_reference_unit).at(plan_tag);
-    const tpu_sync::rpc::RegisterWorkUnitRequest& reference_src =
-        *src_by_unit.at(src_reference_unit);
+    if (ordinal_tags.contains(plan_tag)) {
+      const auto& claims = ordinal_claims.at(plan_tag);
+      for (size_t k = 0; k < precheck.selected.size(); ++k) {
+        if (!claims[k].has_value()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Destination pool ", precheck.selected[k], " (ordinal ", k,
+              ") of tag ", PyStrRepr(plan_tag),
+              " is claimed by no source unit"));
+        }
+        precheck.claim_units.push_back(claims[k]->first);
+        precheck.claim_src_pools.push_back(claims[k]->second);
+      }
+    }
+    // Per entry of `selected`: the source unit and pool it pairs with.
+    const auto src_pool_for = [&](size_t k)
+        -> const tpu_sync::rpc::PoolSpecProto& {
+      if (!precheck.claim_units.empty()) {
+        return src_by_unit.at(precheck.claim_units[k])
+            ->pools(precheck.claim_src_pools[k]);
+      }
+      return src_by_unit.at(src_reference_unit)
+          ->pools(src_pools_by_tag.at(src_reference_unit).at(plan_tag)[k]);
+    };
 
     std::set<int64_t> src_live_values;
     std::set<int64_t> dst_live_values;
@@ -934,7 +1179,7 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
     std::vector<std::vector<PoolLiveSegment>> dst_segment_maps;
     for (size_t k = 0; k < precheck.selected.size(); ++k) {
       const int32_t pool_idx = precheck.selected[k];
-      const auto& src_pool = reference_src.pools(src_selected[k]);
+      const auto& src_pool = src_pool_for(k);
       const auto& dst_pool = dst_meta.pools(pool_idx);
       auto src_segments = LiveSegments(src_pool);
       if (!src_segments.ok()) return src_segments.status();
@@ -1058,12 +1303,203 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
                        plan_tag, ", req_id=", req_id, ", uuid=", uuid));
     }
 
+    if (!precheck.claim_units.empty()) {
+      // Pools paired by dst_pool_ordinal: every claiming unit's spans cover
+      // the tag's whole destination byte space, and they replay over that
+      // unit's own pools only. Coverage, clip and the head-unique owner rule
+      // therefore apply per unit, and each destination pool hears from one
+      // unit, so a pool expects one unit's push streams.
+      std::vector<RaidenId> claiming_units;
+      for (const RaidenId& unit : request.src_units) {
+        if (std::find(precheck.claim_units.begin(), precheck.claim_units.end(),
+                      unit) != precheck.claim_units.end()) {
+          claiming_units.push_back(unit);
+        }
+      }
+      const size_t num_dst = request.dst_units.size();
+      std::vector<std::vector<PoolSpanRegistration>> unit_storage(
+          claiming_units.size());
+      DeclaredSpans all_converted;
+      std::vector<int64_t> extents;
+      std::vector<std::vector<size_t>> block_indices_by_dst;
+      std::vector<std::vector<int64_t>> extents_by_dst;
+      bool tag_head_unique = false;
+      for (size_t u = 0; u < claiming_units.size(); ++u) {
+        const RaidenId& unit = claiming_units[u];
+        DeclaredSpans unit_declared;
+        for (const auto& [declaring_unit, entry] : declared) {
+          if (declaring_unit == unit) unit_declared.emplace_back(unit, entry);
+        }
+        if (unit_declared.empty()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              PythonRepr(unit), " claims pools of tag ", PyStrRepr(plan_tag),
+              " but declares no byte spans for it, req_id=", req_id,
+              ", uuid=", uuid));
+        }
+        int64_t unit_clipped_bytes = 0;
+        int64_t unit_dedup_bytes = 0;
+        bool unit_head_unique = false;
+        absl::Status split_status = SplitGlobalSpaceSpans(
+            plan_tag, tag_skip, dst_live, replica_group_size, &unit_declared,
+            &unit_storage[u], &unit_clipped_bytes, &unit_dedup_bytes,
+            &unit_head_unique);
+        if (!split_status.ok()) return split_status;
+        if (u > 0 && unit_head_unique != tag_head_unique) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Source units declare tag ", PyStrRepr(plan_tag),
+              " in different destination spaces: ", PythonRepr(unit), " and ",
+              PythonRepr(claiming_units[0])));
+        }
+        tag_head_unique = unit_head_unique;
+        const int32_t unit_group_size =
+            unit_head_unique ? replica_group_size : 1;
+        if (unit_head_unique &&
+            dst_ids_g.size() < static_cast<size_t>(replica_group_size)) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Head-unique transfer of tag ", PyStrRepr(plan_tag),
+              " needs at least ", replica_group_size,
+              " destination pages (one per replica); got ", dst_ids_g.size()));
+        }
+        for (size_t k = 0; k < precheck.selected.size(); ++k) {
+          if (!(precheck.claim_units[k] == unit)) continue;
+          const int64_t limit = src_by_unit.at(unit)
+                                    ->pools(precheck.claim_src_pools[k])
+                                    .num_blocks();
+          for (const auto& [declaring_unit, entry] : unit_declared) {
+            for (int64_t block_id : entry->block_ids) {
+              if (block_id >= limit) {
+                return absl::InvalidArgumentError(absl::StrCat(
+                    "Source block id is out of range for pool ",
+                    precheck.selected[k], " at ", PythonRepr(unit)));
+              }
+            }
+          }
+        }
+        std::vector<int64_t> unit_extents;
+        std::vector<std::vector<size_t>> unit_block_indices_by_dst;
+        std::vector<std::vector<int64_t>> unit_extents_by_dst;
+        absl::Status coverage_status = ValidateSpanCoverage(
+            unit_declared, plan_tag, num_dst, dst_ids_g.size(), src_live,
+            dst_live, unit_clipped_bytes + unit_dedup_bytes, unit_group_size,
+            &unit_extents, &unit_block_indices_by_dst, &unit_extents_by_dst);
+        if (!coverage_status.ok()) {
+          return absl::Status(
+              coverage_status.code(),
+              absl::StrCat(coverage_status.message(), " (source unit ",
+                           PythonRepr(unit), ")"));
+        }
+        if (u == 0) {
+          extents = std::move(unit_extents);
+          block_indices_by_dst = std::move(unit_block_indices_by_dst);
+          extents_by_dst = std::move(unit_extents_by_dst);
+        } else if (unit_extents != extents ||
+                   unit_block_indices_by_dst != block_indices_by_dst) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Source units cover tag ", PyStrRepr(plan_tag),
+              " with different destination extents: ", PythonRepr(unit),
+              " differs from ", PythonRepr(claiming_units[0])));
+        }
+        all_converted.insert(all_converted.end(), unit_declared.begin(),
+                             unit_declared.end());
+      }
+      for (size_t k = 0; k < precheck.selected.size(); ++k) {
+        const int64_t dst_num_blocks =
+            dst_meta.pools(precheck.selected[k]).num_blocks();
+        for (int64_t block_id : dst_ids_g) {
+          if (block_id >= dst_num_blocks) {
+            return absl::InvalidArgumentError(
+                absl::StrCat("Destination block id is out of range for pool ",
+                             precheck.selected[k]));
+          }
+        }
+      }
+
+      TransferPairs transfer_pairs_per_sender;
+      absl::Status emit_status = EmitSpanSchedule(
+          all_converted, request.dst_units, dst_peers, dst_ids_g, precheck,
+          static_cast<int32_t>(group_idx), &schedules, &emitted_chunks,
+          &transfer_pairs_per_sender);
+      if (!emit_status.ok()) return emit_status;
+
+      std::map<RaidenId, int32_t, RequestBlockRegistry::RaidenIdLess>
+          expected_pushes_by_dst;
+      for (const RaidenId& dst_unit_id : request.dst_units) {
+        std::optional<int64_t> unit_pushes;
+        for (const RaidenId& unit : claiming_units) {
+          int64_t pushes = 0;
+          auto sender_it = transfer_pairs_per_sender.find(unit);
+          if (sender_it != transfer_pairs_per_sender.end()) {
+            auto pairs_it = sender_it->second.find(dst_unit_id);
+            if (pairs_it != sender_it->second.end()) {
+              pushes = std::min(requested_parallelism,
+                                static_cast<int64_t>(pairs_it->second.size()));
+            }
+          }
+          if (pushes <= 0) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Pool reshard plan contains no pushes from ", PythonRepr(unit),
+                " for tag ", PyStrRepr(plan_tag), " at destination unit ",
+                PythonRepr(dst_unit_id)));
+          }
+          if (unit_pushes.has_value() && *unit_pushes != pushes) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Source units push tag ", PyStrRepr(plan_tag),
+                " to destination unit ", PythonRepr(dst_unit_id),
+                " in different stream counts: ", PythonRepr(claiming_units[0]),
+                " ", *unit_pushes, ", ", PythonRepr(unit), " ", pushes));
+          }
+          unit_pushes = pushes;
+        }
+        expected_pushes_by_dst[dst_unit_id] = static_cast<int32_t>(*unit_pushes);
+      }
+      PlanPoolGroup group;
+      group.pool_indices = precheck.selected;
+      group.dst_device_block_ids = dst_ids_g;
+      group.expected_pushes_by_dst = std::move(expected_pushes_by_dst);
+      group.dst_expected_extent_bytes = extents;
+      for (const RaidenId& unit : precheck.claim_units) {
+        group.pool_source_ranks.push_back(
+            static_cast<int32_t>(src_by_unit.at(unit)->transfer_rank()));
+      }
+      if (tag_head_unique) {
+        for (size_t d = 0; d < num_dst; ++d) {
+          const RaidenId& dst_unit_id = request.dst_units[d];
+          std::vector<int64_t>& own_ids =
+              group.dst_device_block_ids_by_dst[dst_unit_id];
+          for (size_t index : block_indices_by_dst[d]) {
+            own_ids.push_back(dst_ids_g[index]);
+          }
+          group.dst_expected_extent_bytes_by_dst[dst_unit_id] =
+              extents_by_dst[d];
+        }
+      }
+      group.order_rank = group_idx == 0 ? 0 : 1;
+      pool_groups.push_back(std::move(group));
+      union_selected.insert(union_selected.end(), precheck.selected.begin(),
+                            precheck.selected.end());
+      flat_extents.insert(flat_extents.end(), extents.begin(), extents.end());
+      continue;
+    }
+
     std::vector<PoolSpanRegistration> converted_storage;
     int64_t tag_clipped_bytes = 0;
-    absl::Status split_status =
-        SplitGlobalSpaceSpans(plan_tag, tag_skip, dst_live, &declared,
-                              &converted_storage, &tag_clipped_bytes);
+    int64_t tag_dedup_bytes = 0;
+    bool tag_head_unique = false;
+    absl::Status split_status = SplitGlobalSpaceSpans(
+        plan_tag, tag_skip, dst_live, replica_group_size, &declared,
+        &converted_storage, &tag_clipped_bytes, &tag_dedup_bytes,
+        &tag_head_unique);
     if (!split_status.ok()) return split_status;
+    const int32_t tag_group_size = tag_head_unique ? replica_group_size : 1;
+    if (tag_head_unique &&
+        dst_ids_g.size() < static_cast<size_t>(replica_group_size)) {
+      // Every replica of a group must land at least one page, or it would
+      // be armed for nothing and never report.
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Head-unique transfer of tag ", PyStrRepr(plan_tag), " needs at least ",
+          replica_group_size, " destination pages (one per replica); got ",
+          dst_ids_g.size()));
+    }
 
     for (size_t k = 0; k < precheck.selected.size(); ++k) {
       const int32_t pool_idx = precheck.selected[k];
@@ -1090,9 +1526,12 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
 
     const size_t num_dst = request.dst_units.size();
     std::vector<int64_t> extents;
-    absl::Status coverage_status =
-        ValidateSpanCoverage(declared, plan_tag, num_dst, dst_ids_g.size(),
-                             src_live, dst_live, tag_clipped_bytes, &extents);
+    std::vector<std::vector<size_t>> block_indices_by_dst;
+    std::vector<std::vector<int64_t>> extents_by_dst;
+    absl::Status coverage_status = ValidateSpanCoverage(
+        declared, plan_tag, num_dst, dst_ids_g.size(), src_live, dst_live,
+        tag_clipped_bytes + tag_dedup_bytes, tag_group_size, &extents,
+        &block_indices_by_dst, &extents_by_dst);
     if (!coverage_status.ok()) return coverage_status;
 
     TransferPairs transfer_pairs_per_sender;
@@ -1130,6 +1569,18 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
     group.dst_device_block_ids = dst_ids_g;
     group.expected_pushes_by_dst = std::move(expected_pushes_by_dst);
     group.dst_expected_extent_bytes = extents;
+    if (tag_head_unique) {
+      for (size_t d = 0; d < num_dst; ++d) {
+        const RaidenId& dst_unit_id = request.dst_units[d];
+        std::vector<int64_t>& own_ids =
+            group.dst_device_block_ids_by_dst[dst_unit_id];
+        for (size_t index : block_indices_by_dst[d]) {
+          own_ids.push_back(dst_ids_g[index]);
+        }
+        group.dst_expected_extent_bytes_by_dst[dst_unit_id] =
+            extents_by_dst[d];
+      }
+    }
     // FA (the first requested tag by connector convention) uploads first;
     // state classes land after it on aliased arena pages.
     group.order_rank = group_idx == 0 ? 0 : 1;
@@ -1190,6 +1641,14 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
     std::map<int32_t, int32_t>& remap = plan.src_pool_indices[unit];
     const auto& by_tag = src_pools_by_tag.at(unit);
     for (const TagPrecheck& precheck : tag_precheck) {
+      if (!precheck.claim_units.empty()) {
+        for (size_t k = 0; k < precheck.selected.size(); ++k) {
+          if (precheck.claim_units[k] == unit) {
+            remap[precheck.selected[k]] = precheck.claim_src_pools[k];
+          }
+        }
+        continue;
+      }
       auto tag_it = by_tag.find(dst_meta.pools(precheck.selected[0]).tag());
       if (tag_it == by_tag.end()) continue;
       for (size_t k = 0; k < precheck.selected.size(); ++k) {
@@ -1207,6 +1666,7 @@ absl::StatusOr<PoolReshardPlan> BuildPoolReshardPlan(
   plan.skipped_pool_counts = std::move(skipped_pool_counts);
   plan.dst_expected_extent_bytes = std::move(flat_extents);
   plan.pool_groups = std::move(pool_groups);
+  plan.dst_replica_group_size = replica_group_size;
   return plan;
 }
 

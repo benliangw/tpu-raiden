@@ -23,7 +23,9 @@
 #include "absl/status/status_matchers.h"
 #include "grpcpp/create_channel.h"
 #include "grpcpp/security/credentials.h"
+#include "tpu_sync/core/controller/grpc_limits.h"
 #include "tpu_sync/core/controller/worker_service_client.h"
+#include "tpu_sync/proto/transfer_program.pb.h"
 #include "tpu_sync/proto/worker_service.pb.h"
 
 namespace tpu_raiden {
@@ -32,6 +34,8 @@ namespace controller {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+using ::testing::Not;
 
 TEST(WorkerServiceServerTest, StartServerAndGetPortWorks) {
   WorkerServiceServer& server = WorkerServiceServer::GetInstance();
@@ -69,6 +73,22 @@ TEST(WorkerServiceServerTest, SingletonIsReused) {
   ABSL_ASSERT_OK(server2.StartServer(/*host_allocator=*/nullptr, /*port=*/0));
   int port2 = server2.GetRaidenWorkerPort();
   EXPECT_EQ(port1, port2);
+}
+
+TEST(WorkerServiceServerTest, AcceptsTransferProgramsPastTheGrpcDefault) {
+  WorkerServiceServer& server = WorkerServiceServer::GetInstance();
+  ABSL_ASSERT_OK(server.StartServer(/*host_allocator=*/nullptr, /*port=*/0));
+  WorkerServiceClient client(CreateControllerChannel(
+      "localhost:" + std::to_string(server.GetRaidenWorkerPort())));
+
+  // 6 MB, past gRPC's 4 MiB receive default. The program carries no role, so
+  // the worker rejects it after receiving it, not the transport before.
+  ::tpu_sync::proto::TransferProgramRequest request;
+  request.mutable_envelope()->set_req_id(std::string(6 << 20, 'x'));
+  auto resp_or = client.SubmitTransferProgram(request).Await();
+  ASSERT_FALSE(resp_or.ok());
+  EXPECT_THAT(resp_or.status().message(),
+              Not(HasSubstr("larger than max")));
 }
 
 TEST(WorkerServiceServerTest, StartServerWithInvalidPortFails) {

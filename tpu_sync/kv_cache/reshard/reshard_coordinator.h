@@ -81,6 +81,8 @@ struct PoolReshardArgs {
   std::vector<int64_t> dst_block_counts;
   // Per-tag destination clip (empty = all zeros); see PlanRequest.
   std::vector<int64_t> dst_skip_bytes;
+  // Head-unique transfer group size (1 = replicated); see PlanRequest.
+  int32_t dst_replica_group_size = 1;
 };
 
 // Port of _start_pool_reshard_transfer + _execute_pool_reshard, executed

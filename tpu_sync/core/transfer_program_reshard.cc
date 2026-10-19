@@ -185,6 +185,7 @@ absl::StatusOr<::tpu_sync::proto::TransferProgramRequest> CompileStartTransfer(
     *out_group->mutable_dst_expected_extent_bytes() =
         group.dst_expected_extent_bytes();
     out_group->set_order_rank(group.order_rank());
+    *out_group->mutable_pool_source_ranks() = group.pool_source_ranks();
   }
 
   // Emit steps rank-block by rank-block in ascending rank order so the
@@ -272,6 +273,7 @@ absl::StatusOr<::tpu_sync::rpc::StartTransferRequest> LowerToStartTransfer(
     *out_group->mutable_dst_expected_extent_bytes() =
         group.dst_expected_extent_bytes();
     out_group->set_order_rank(group.order_rank());
+    *out_group->mutable_pool_source_ranks() = group.pool_source_ranks();
   }
 
   for (const ::tpu_sync::proto::TransferStep& step : program.steps()) {

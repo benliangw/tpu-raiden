@@ -103,6 +103,7 @@ class KVCacheManager:
       raiden_controller_address: Optional[str] = None,
       worker_id: Optional[str] = None,
       enable_shm: bool = False,
+      shm_group_key: Optional[str] = None,
       backend_configs: Optional[Sequence[Any]] = None,
   ):
     """Instantiates the TransferEngine-based KVCacheManager.
@@ -129,6 +130,11 @@ class KVCacheManager:
         segments named by RAIDEN_SHM_KEY. The env var supplies the segment
         namespace; this flag supplies the per-manager decision. Managers whose
         host buffers are transient staging must leave it off.
+      shm_group_key: Place the host pool in the shared-memory segment of this
+        name, which every manager of the same group on this host maps, so
+        the group holds one copy of the pool. Every manager of the group must
+        register the same tensor geometry in the same order; host_blocks
+        mode only. Takes precedence over enable_shm.
       backend_configs: Optional backend configurations (e.g persistent storage).
     """
     self._admission_summary = None
@@ -147,6 +153,7 @@ class KVCacheManager:
           # node_id (see the non-host_blocks branch, which already forwards it).
           node_id=node_id,
           enable_shm=enable_shm,
+          shm_group_key=shm_group_key,
       )
     else:
       if max_blocks is None or num_slots is None:

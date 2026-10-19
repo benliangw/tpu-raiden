@@ -38,6 +38,7 @@
 #include "tpu_sync/core/host_memory_allocator.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
 #include "tpu_sync/core/raw_transfer_core.h"
+#include "tpu_sync/core/reshard_send_session.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
 
@@ -156,10 +157,11 @@ class StagingBlockAllocator {
   void Shutdown();
 
   // Leases bounded pool staging arena slots for |uuid| on |storage_index| for
-  // |device_block_ids| via |base_|.
+  // |device_block_ids| via |base_| (|contiguous|: see
+  // KVCacheManagerBase::AcquirePoolStagingLease).
   absl::Status AcquirePoolStagingLease(
       uint64_t uuid, size_t storage_index,
-      absl::Span<const int64_t> device_block_ids);
+      absl::Span<const int64_t> device_block_ids, bool contiguous = false);
 
   // Releases all bounded pool staging leases held by |uuid|.
   void ReleasePoolStagingLeases(uint64_t uuid);
@@ -387,6 +389,9 @@ class KVCacheManagerWithTransfer {
   double control_timeout_s_ = 10.0;
 
   std::unique_ptr<StagingBlockAllocator> staging_allocator_;
+  // Lanes of PoolReshardPush's D2H issue (TPU_RAIDEN_SENDER_LANES).
+  PoolReshardSenderLanes sender_lanes_{
+      PoolReshardSenderOptions::FromEnv().lanes};
   // TransferSendSession is shared across threads: created/timed-out/cleaned-up
   // on the main thread, but accessed asynchronously in control worker threads
   // handling pull connections.

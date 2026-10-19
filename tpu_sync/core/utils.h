@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -213,6 +214,43 @@ inline HostBufferAllocator CreateHostMemoryAllocator(
 
 inline HostBufferAllocator CreateHostMemoryAllocator(xla::PjRtClient* client) {
   return CreateHostMemoryAllocator(client, /*enable_shm=*/false);
+}
+
+// Host buffer allocator for a pool whose bytes the processes of one group on
+// this host share (CreateGroupShared): the first `shared_allocations` requests
+// -- one per block array and shard of the pool, made in the same order by
+// every process of the group -- map consecutive regions of the segment named
+// `segment_key`; any later request (a staging buffer) is private to this
+// process, since its order need not match across processes. Such a pool must
+// not be grown afterwards (EnsureHostMirrorCovers): the grown copy would be
+// private to the process that grew it.
+inline HostBufferAllocator CreateGroupSharedHostMemoryAllocator(
+    xla::PjRtClient* client, absl::string_view segment_key,
+    int64_t num_host_blocks, size_t shared_allocations) {
+  SharedMemoryHeader expected_schema;
+  absl::SNPrintF(expected_schema.model_uid, sizeof(expected_schema.model_uid),
+                 "group_shared_pool");
+  expected_schema.num_blocks = num_host_blocks;
+  auto shared_or = SharedMemoryHostMemoryAllocator::CreateGroupShared(
+      client, segment_key, expected_schema);
+  auto private_or = HostMemoryAllocator::Create(client);
+  if (!shared_or.ok() || !private_or.ok()) {
+    absl::Status status =
+        !shared_or.ok() ? shared_or.status() : private_or.status();
+    return [status](size_t size_bytes, const xla::PjRtDevice* device)
+               -> absl::StatusOr<HostBufferAllocation> { return status; };
+  }
+  std::shared_ptr<HostMemoryAllocator> shared = std::move(shared_or).value();
+  std::shared_ptr<HostMemoryAllocator> owned = std::move(private_or).value();
+  auto served = std::make_shared<std::atomic<size_t>>(0);
+  return [shared, owned, served, shared_allocations](
+             size_t size_bytes, const xla::PjRtDevice* device)
+             -> absl::StatusOr<HostBufferAllocation> {
+    if (served->fetch_add(1) < shared_allocations) {
+      return shared->AllocateDmaMappedForDevice(size_bytes, device);
+    }
+    return owned->AllocateDmaMappedForDevice(size_bytes, device);
+  };
 }
 
 struct RawCopyChunk {

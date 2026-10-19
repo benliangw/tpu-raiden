@@ -112,6 +112,8 @@ std::vector<reshard::ClientPoolSpec> ManifestOf(nb::handle sequence) {
     pool.block_stride_bytes = DictInt(d, "block_stride_bytes", 0);
     pool.num_blocks = DictInt(d, "num_blocks", 0);
     pool.dtype_tag = DictStr(d, "dtype_tag", "");
+    pool.dst_pool_ordinal =
+        static_cast<int32_t>(DictInt(d, "dst_pool_ordinal", -1));
     if (d.contains("regions")) {
       for (nb::handle region_item : d["regions"]) {
         nb::dict r = nb::cast<nb::dict>(region_item);
@@ -247,14 +249,15 @@ NB_MODULE(_tpu_raiden_torch, m) {
       .def(nb::init<const std::vector<std::vector<at::Tensor>>&,
                     std::optional<int>, std::optional<int>, bool, int, int,
                     std::optional<std::string>, std::optional<std::string>,
-                    int64_t, bool>(),
+                    int64_t, bool, std::optional<std::string>>(),
            nb::arg("device_tensors"), nb::arg("local_port") = nb::none(),
            nb::arg("host_blocks_to_allocate") = nb::none(),
            nb::arg("unsafe_skip_buffer_lock") = false,
            nb::arg("parallelism") = 1, nb::arg("raiden_worker_port") = 0,
            nb::arg("raiden_controller_address") = nb::none(),
            nb::arg("worker_id") = nb::none(), nb::arg("node_id") = 0,
-           nb::arg("enable_shm") = false)
+           nb::arg("enable_shm") = false,
+           nb::arg("shm_group_key") = nb::none())
       .def(nb::init<const std::vector<at::Tensor>&, int64_t, int64_t, int64_t,
                     int64_t, double, bool, int, std::optional<int>, int,
                     std::optional<std::string>, std::optional<std::string>,
@@ -1056,6 +1059,21 @@ NB_MODULE(_tpu_raiden_torch, m) {
           },
           nb::arg("block_hashes"))
       .def(
+          "demote",
+          [](tpu_raiden::kv_cache::KVCacheStoreWrapper& self,
+             const std::vector<nb::bytes>& block_hashes) -> size_t {
+            auto hashes = ToStdStringVector(block_hashes);
+            return self->Demote(hashes);
+          },
+          nb::arg("block_hashes"))
+      .def(
+          "set_d2h_writer_node_ids",
+          [](tpu_raiden::kv_cache::KVCacheStoreWrapper& self,
+             const std::vector<int64_t>& node_ids) {
+            self->SetD2hWriterNodeIds(node_ids);
+          },
+          nb::arg("node_ids"))
+      .def(
           "read_remote",
           [](tpu_raiden::kv_cache::KVCacheStoreWrapper& self,
              const std::vector<nb::bytes>& block_hashes,
@@ -1361,7 +1379,8 @@ NB_MODULE(_tpu_raiden_torch, m) {
               bool has_transfer_pool_tags,
               const std::vector<std::string>& transfer_pool_tags,
               const std::vector<int64_t>& dst_block_counts,
-              const std::vector<int64_t>& dst_skip_bytes) {
+              const std::vector<int64_t>& dst_skip_bytes,
+              int32_t dst_replica_group_size) {
              tpu_raiden::kv_cache::reshard::StartTransferArgs args;
              for (const auto& unit : src_units) {
                args.src_units.push_back(
@@ -1385,6 +1404,7 @@ NB_MODULE(_tpu_raiden_torch, m) {
              args.transfer_pool_tags = transfer_pool_tags;
              args.dst_block_counts = dst_block_counts;
              args.dst_skip_bytes = dst_skip_bytes;
+             args.dst_replica_group_size = dst_replica_group_size;
              nb::gil_scoped_release release;
              absl::StatusOr<bool> result = self.client->StartTransfer(args);
              ::tpu_raiden::kv_cache::reshardpb2::ThrowIfError(result.status());
@@ -1426,9 +1446,15 @@ NB_MODULE(_tpu_raiden_torch, m) {
   // Capability marker for the vLLM connector's version-skew probe: present
   // and true iff start_transfer accepts the dst_skip_bytes clip.
   m.attr("reshard_client_supports_dst_skip_bytes") = true;
+  // Present and true iff start_transfer accepts dst_replica_group_size
+  // (head-unique transfer).
+  m.attr("reshard_client_supports_dst_replica_groups") = true;
   // Present and true iff get_request_block_status (the read-only registry
   // lifecycle probe) is bound.
   m.attr("reshard_client_supports_request_block_status") = true;
+  // Present and true iff register_work_unit carries dst_pool_ordinal and the
+  // reshard planner pairs a tag's pools across source units by it.
+  m.attr("reshard_client_supports_pool_ordinals") = true;
 
   // NOTE: KVCacheStoreWrapper is already bound above as "KVCacheStore";
   // nanobind keys class bindings by C++ type, so a second nb::class_ for the

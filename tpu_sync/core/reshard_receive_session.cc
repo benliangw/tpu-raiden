@@ -153,6 +153,9 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
     std::vector<int64_t> dst_ids;
     std::vector<int64_t> extents;
     int64_t expected_pushes = 0;
+    // Source ranks that each push their own pools of the group (pools
+    // paired by ordinal); empty when every source pushes every pool.
+    absl::flat_hash_set<int32_t> claiming_ranks;
   };
   std::vector<GroupView> groups;
   absl::flat_hash_set<size_t> grouped_pools;
@@ -171,6 +174,15 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
     view.extents.assign(group.dst_expected_extent_bytes().begin(),
                         group.dst_expected_extent_bytes().end());
     view.expected_pushes = group.expected_pushes();
+    if (group.pool_source_ranks_size() > 0) {
+      if (group.pool_source_ranks_size() != group.pool_indices_size()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "group pool_source_ranks has ", group.pool_source_ranks_size(),
+            " entries for ", group.pool_indices_size(), " pools"));
+      }
+      view.claiming_ranks.insert(group.pool_source_ranks().begin(),
+                                 group.pool_source_ranks().end());
+    }
     groups.push_back(std::move(view));
   }
   if (grouped_pools.size() !=
@@ -195,7 +207,12 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
     std::vector<kv_cache::PoolLiveSegment> segments;
     int64_t live_bytes = 0;
     absl::flat_hash_map<int64_t, size_t> ordinals;
-    std::vector<std::vector<std::pair<int64_t, int64_t>>> coverage;
+    // Keyed by source rank for a group whose pools are claimed per source
+    // (each claiming source covers every block once for its own pools);
+    // one shared entry (key 0) otherwise.
+    absl::flat_hash_map<int32_t,
+                        std::vector<std::vector<std::pair<int64_t, int64_t>>>>
+        coverage;
     absl::flat_hash_map<
         int32_t, absl::flat_hash_set<std::tuple<std::string, int64_t, int64_t>>>
         pairs_by_sender;
@@ -259,7 +276,13 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
     for (size_t ordinal = 0; ordinal < view.dst_ids.size(); ++ordinal) {
       state.ordinals[view.dst_ids[ordinal]] = ordinal;
     }
-    state.coverage.resize(view.dst_ids.size());
+    if (view.claiming_ranks.empty()) {
+      state.coverage[0].resize(view.dst_ids.size());
+    } else {
+      for (int32_t rank : view.claiming_ranks) {
+        state.coverage[rank].resize(view.dst_ids.size());
+      }
+    }
   }
 
   int64_t expanded_repeats = 0;
@@ -271,6 +294,15 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
             "reshard entry declares an unknown pool group ", group_idx));
       }
       GroupState& state = states[group_idx];
+      const bool per_source = !groups[group_idx].claiming_ranks.empty();
+      if (per_source &&
+          !groups[group_idx].claiming_ranks.contains(source_rank)) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "reshard entry from source rank ", source_rank, " targets group ",
+            group_idx, ", none of whose pools that source pushes"));
+      }
+      std::vector<std::vector<std::pair<int64_t, int64_t>>>& coverage =
+          state.coverage[per_source ? source_rank : 0];
       const auto ordinal_it = state.ordinals.find(entry.dst_block_id());
       if (ordinal_it == state.ordinals.end()) {
         return absl::InvalidArgumentError(absl::StrCat(
@@ -300,7 +332,7 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
               "reshard entry exceeds destination block ", entry.dst_block_id(),
               " declared live tail: end=", range->second, " extent=", extent));
         }
-        state.coverage[ordinal_it->second].push_back(*range);
+        coverage[ordinal_it->second].push_back(*range);
       }
       state.pairs_by_sender[source_rank].insert(std::make_tuple(
           entry.dst_peer(), static_cast<int64_t>(entry.src_block_id()),
@@ -311,37 +343,63 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
   for (size_t group_idx = 0; group_idx < groups.size(); ++group_idx) {
     const GroupView& view = groups[group_idx];
     GroupState& state = states[group_idx];
-    int64_t calculated_pushes = 0;
-    for (const auto& [source_rank, pairs] : state.pairs_by_sender) {
-      calculated_pushes +=
-          std::min(parallelism, static_cast<int64_t>(pairs.size()));
-    }
-    if (calculated_pushes != view.expected_pushes) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "expected pushes for group ", group_idx,
-          " do not match the received schedules: declared=",
-          view.expected_pushes, " recomputed=", calculated_pushes));
-    }
-    for (size_t ordinal = 0; ordinal < view.dst_ids.size(); ++ordinal) {
-      std::vector<std::pair<int64_t, int64_t>>& intervals =
-          state.coverage[ordinal];
-      std::sort(intervals.begin(), intervals.end());
-      int64_t covered_until = 0;
-      for (const auto& [start_bytes, end_bytes] : intervals) {
-        if (start_bytes != covered_until) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "receiver schedule has a destination coverage ",
-              start_bytes < covered_until ? "overlap" : "gap", " for block ",
-              view.dst_ids[ordinal], " at byte ", start_bytes));
-        }
-        covered_until = end_bytes;
+    if (view.claiming_ranks.empty()) {
+      int64_t calculated_pushes = 0;
+      for (const auto& [source_rank, pairs] : state.pairs_by_sender) {
+        calculated_pushes +=
+            std::min(parallelism, static_cast<int64_t>(pairs.size()));
       }
-      if (covered_until != view.extents[ordinal]) {
+      if (calculated_pushes != view.expected_pushes) {
         return absl::InvalidArgumentError(absl::StrCat(
-            "receiver schedule does not cover the exact live bytes for "
-            "destination block ",
-            view.dst_ids[ordinal], ": covered=", covered_until,
-            " expected=", view.extents[ordinal]));
+            "expected pushes for group ", group_idx,
+            " do not match the received schedules: declared=",
+            view.expected_pushes, " recomputed=", calculated_pushes));
+      }
+    } else {
+      // Each pool hears from its one claiming source, so every claiming
+      // source's streams must alone make up the pool's expected pushes.
+      for (int32_t rank : view.claiming_ranks) {
+        auto pairs_it = state.pairs_by_sender.find(rank);
+        const int64_t calculated_pushes =
+            pairs_it == state.pairs_by_sender.end()
+                ? 0
+                : std::min(parallelism,
+                           static_cast<int64_t>(pairs_it->second.size()));
+        if (calculated_pushes != view.expected_pushes) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "expected pushes for group ", group_idx, " from source rank ",
+              rank, " do not match the received schedules: declared=",
+              view.expected_pushes, " recomputed=", calculated_pushes));
+        }
+      }
+    }
+    for (auto& [rank, coverage] : state.coverage) {
+      const std::string source_suffix =
+          view.claiming_ranks.empty()
+              ? ""
+              : absl::StrCat(" from source rank ", rank);
+      for (size_t ordinal = 0; ordinal < view.dst_ids.size(); ++ordinal) {
+        std::vector<std::pair<int64_t, int64_t>>& intervals =
+            coverage[ordinal];
+        std::sort(intervals.begin(), intervals.end());
+        int64_t covered_until = 0;
+        for (const auto& [start_bytes, end_bytes] : intervals) {
+          if (start_bytes != covered_until) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "receiver schedule has a destination coverage ",
+                start_bytes < covered_until ? "overlap" : "gap", " for block ",
+                view.dst_ids[ordinal], " at byte ", start_bytes,
+                source_suffix));
+          }
+          covered_until = end_bytes;
+        }
+        if (covered_until != view.extents[ordinal]) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "receiver schedule does not cover the exact live bytes for "
+              "destination block ",
+              view.dst_ids[ordinal], ": covered=", covered_until,
+              " expected=", view.extents[ordinal], source_suffix));
+        }
       }
     }
   }

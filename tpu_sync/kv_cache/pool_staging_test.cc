@@ -520,6 +520,100 @@ TEST(PoolStagingTest, PoolHostBaseAddrs) {
   EXPECT_TRUE(addrs.host_base_addrs().empty());
 }
 
+TEST(PoolStagingTest, ContiguousLeaseLetsBatchedCopiesMerge) {
+  constexpr int64_t kStride = 64;
+  constexpr int64_t kNumBlocks = 32;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1,
+                             /*slice_byte_size=*/kStride, /*host_blocks=*/1);
+  manager.SetDeviceBacked(0, kStride * kNumBlocks);
+  // 2 leases x 4 blocks = 8 slots.
+  ABSL_ASSERT_OK(manager.RegisterPools(
+      {DensePool("fa", 0, 0, kStride, kNumBlocks,
+                 /*staging_blocks_per_request=*/4)},
+      /*staging_leases=*/2));
+  // A released lease returns its slots in lease order, so the LIFO list
+  // hands them out again in reverse: uuid 5 takes slots 0-2 and gives them
+  // back, and the next three consecutive blocks land on slots 2, 1, 0.
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      5, 0, std::vector<int64_t>{20, 21, 22}, absl::Milliseconds(50)));
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      6, 0, std::vector<int64_t>{30}, absl::Milliseconds(50)));
+  manager.ReleasePoolStagingLeases(5);
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      7, 0, std::vector<int64_t>{10, 11, 12}, absl::Milliseconds(50)));
+  int64_t copies = 0;
+  std::vector<KVCacheManagerBase::PoolBlockList> pools = {{0, {10, 11, 12}}};
+  ABSL_ASSERT_OK(
+      manager.D2hPoolBlocksBatched(pools, /*uuid=*/7, /*merge_adjacent=*/true,
+                                   &copies)
+          .status());
+  EXPECT_EQ(copies, 3);
+  manager.ReleasePoolStagingLeases(7);
+
+  // The contiguous lease takes the lowest free run of three (slots 0-2),
+  // whatever order the blocks come in.
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      8, 0, std::vector<int64_t>{12, 10, 11}, absl::Milliseconds(50),
+      /*contiguous=*/true));
+  ABSL_ASSERT_OK(
+      manager.D2hPoolBlocksBatched(pools, 8, /*merge_adjacent=*/true, &copies)
+          .status());
+  EXPECT_EQ(copies, 1);
+  ABSL_ASSERT_OK(
+      manager.D2hPoolBlocksBatched(pools, 8, /*merge_adjacent=*/false, &copies)
+          .status());
+  EXPECT_EQ(copies, 3);
+  EXPECT_EQ(manager.PoolStagingSummary()[0].free_slots, 4);
+
+  // With no free run long enough the blocks split over the longest runs:
+  // slots 3 (uuid 6) and 4 (uuid 10) are held, so 0-2 and 5-7 are free.
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      10, 0, std::vector<int64_t>{50}, absl::Milliseconds(50)));
+  manager.ReleasePoolStagingLeases(8);
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      9, 0, std::vector<int64_t>{20, 21, 22, 23}, absl::Milliseconds(50),
+      /*contiguous=*/true));
+  pools = {{0, {20, 21, 22, 23}}};
+  ABSL_ASSERT_OK(
+      manager.D2hPoolBlocksBatched(pools, 9, /*merge_adjacent=*/true, &copies)
+          .status());
+  EXPECT_EQ(copies, 2);
+  EXPECT_EQ(manager.PoolStagingSummary()[0].free_slots, 2);
+}
+
+TEST(PoolStagingTest, BatchedCopiesMatchPerPoolExtents) {
+  constexpr int64_t kStride = 64;
+  constexpr int64_t kNumBlocks = 16;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1,
+                             /*slice_byte_size=*/kStride, /*host_blocks=*/1);
+  manager.SetDeviceBacked(0, kStride * kNumBlocks);
+  // Full mirror (no leases): two strided pools on one storage.
+  ABSL_ASSERT_OK(manager.RegisterPools(
+      {StridedPool("a", 0, 0, kStride, kNumBlocks, 0),
+       StridedPool("b", 0, 16, kStride, kNumBlocks, 0)},
+      /*staging_leases=*/0));
+  int64_t copies = 0;
+  std::vector<KVCacheManagerBase::PoolBlockList> pools = {{0, {2, 3}},
+                                                          {1, {2}}};
+  ABSL_ASSERT_OK(manager
+                     .D2hPoolBlocksBatched(pools, std::nullopt,
+                                           /*merge_adjacent=*/false, &copies)
+                     .status());
+  // Pool a: [0, 16) and [32, 48) of blocks 2 and 3; pool b: [16, 32) and
+  // [48, 64) of block 2.
+  EXPECT_EQ(copies, 6);
+  ABSL_ASSERT_OK(manager
+                     .D2hPoolBlocksBatched(pools, std::nullopt,
+                                           /*merge_adjacent=*/true, &copies)
+                     .status());
+  // Block 2 is whole once both pools' halves join, and it runs into block 3's
+  // first extent: [128, 208) and [224, 240).
+  EXPECT_EQ(copies, 2);
+  pools = {{5, {1}}};
+  EXPECT_THAT(manager.D2hPoolBlocksBatched(pools, std::nullopt, true).status(),
+              StatusIs(absl::StatusCode::kOutOfRange));
+}
+
 }  // namespace
 }  // namespace kv_cache
 }  // namespace tpu_raiden

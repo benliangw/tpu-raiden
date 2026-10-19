@@ -18,6 +18,13 @@ load("@rules_python//python:defs.bzl", "py_library")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "grpc_limits",
+    hdrs = ["grpc_limits.h"],
+    visibility = ["//visibility:public"],
+    deps = ["@com_github_grpc_grpc//:grpc++"],
+)
+
+cc_library(
     name = "worker_service_client",
     srcs = ["worker_service_client.cc"],
     hdrs = ["worker_service_client.h"],
@@ -59,6 +66,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
     ],
 )
 
@@ -68,6 +76,7 @@ cc_library(
     hdrs = ["worker_service_server.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":grpc_limits",
         ":worker_service_impl",
         "//tpu_sync/core:host_memory_allocator",
         "//tpu_sync/core:kv_manager_holder",
@@ -87,6 +96,7 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
+        ":grpc_limits",
         ":controller_server",
         ":controller_service",
         ":worker_registry",
@@ -104,6 +114,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
@@ -123,6 +134,7 @@ cc_library(
     hdrs = ["controller_client.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":grpc_limits",
         "//tpu_sync/common:grpc_util",
         "//tpu_sync/core:raiden_transfer_endpoint",
         "//tpu_sync/proto:controller_service_cc_grpc",
@@ -140,6 +152,7 @@ cc_library(
     hdrs = ["worker_registry.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":grpc_limits",
         ":worker_service_client",
         "//tpu_sync/core:raiden_transfer_endpoint",
         "//tpu_sync/proto:worker_service_cc_proto",
@@ -190,6 +203,7 @@ cc_library(
     hdrs = ["controller_server.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":grpc_limits",
         ":controller_service",
         ":worker_registry",
         "@com_github_grpc_grpc//:grpc++",
@@ -307,8 +321,10 @@ cc_test(
     name = "worker_service_server_test",
     srcs = ["worker_service_server_test.cc"],
     deps = [
+        ":grpc_limits",
         ":worker_service_client",
         ":worker_service_server",
+        "//tpu_sync/proto:transfer_program_cc_proto",
         "//tpu_sync/proto:worker_service_cc_proto",
         "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/status",

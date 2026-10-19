@@ -45,13 +45,18 @@ namespace torch {
 
 class TorchKVCacheManager : public KVCacheManagerWithTransfer {
  public:
-  // PyTorch sharded constructor E2E (cache-only by default)
+  // PyTorch sharded constructor E2E (cache-only by default). With
+  // shm_group_key the host pool lives in the shared-memory segment of that
+  // name, which every manager of the same group on this host maps (see
+  // CreateGroupSharedHostMemoryAllocator); it takes precedence over
+  // enable_shm.
   TorchKVCacheManager(
       const std::vector<std::vector<at::Tensor>>& device_tensors,
       std::optional<int> local_port = std::nullopt,
       std::optional<int> host_blocks_to_allocate = std::nullopt,
       bool unsafe_skip_buffer_lock = false, int parallelism = 1,
-      int64_t node_id = 0, bool enable_shm = false);
+      int64_t node_id = 0, bool enable_shm = false,
+      std::optional<std::string> shm_group_key = std::nullopt);
 
   // Raw PjRtBuffer sharded constructor
   TorchKVCacheManager(
@@ -148,7 +153,8 @@ class TorchKVCacheManager : public KVCacheManagerWithTransfer {
                       bool unsafe_skip_buffer_lock, int parallelism,
                       int64_t node_id, int64_t local_control_port,
                       int64_t max_blocks, int64_t num_slots, double timeout_s,
-                      std::vector<at::Tensor> kv_caches, bool enable_shm);
+                      std::vector<at::Tensor> kv_caches, bool enable_shm,
+                      std::optional<std::string> shm_group_key = std::nullopt);
 
   std::vector<at::Tensor> kv_caches_;
   // Keep-alives for the materialized device buffers backing the manager.
@@ -166,7 +172,8 @@ class KVCacheManager {
       int raiden_worker_port = 0,
       std::optional<std::string> raiden_controller_address = std::nullopt,
       std::optional<std::string> worker_id = std::nullopt, int64_t node_id = 0,
-      bool enable_shm = false);
+      bool enable_shm = false,
+      std::optional<std::string> shm_group_key = std::nullopt);
 
   KVCacheManager(
       const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,

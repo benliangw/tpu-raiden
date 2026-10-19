@@ -1091,6 +1091,20 @@ void KVCacheStore::Release(const std::vector<std::string>& block_hashes) {
   }
 }
 
+size_t KVCacheStore::Demote(const std::vector<std::string>& block_hashes) {
+  size_t demoted = 0;
+  for (auto& backend : backends_) {
+    if (backend) demoted += backend->Demote(block_hashes);
+  }
+  return demoted;
+}
+
+void KVCacheStore::SetD2hWriterNodeIds(const std::vector<int64_t>& node_ids) {
+  if (raiden_controller_) {
+    raiden_controller_->SetD2hWriterNodeIds(node_ids);
+  }
+}
+
 int KVCacheStore::GetPinCount(const std::string& hash) const {
   for (const auto& backend : backends_) {
     if (backend) {

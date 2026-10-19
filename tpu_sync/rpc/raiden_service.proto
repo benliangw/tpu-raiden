@@ -63,6 +63,11 @@ message PoolSpecProto {
   int64 num_blocks = 5;
   repeated RegionSpecProto regions = 6;
   string dtype_tag = 7;
+  // A source pool's position among the destination's pools with the same
+  // tag (the tag's pools in full-model order), for a source unit that holds
+  // a subset of them (a pipeline stage). Absent on every pool of a unit:
+  // the unit's pools of the tag pair with the destination's by position.
+  optional int32 dst_pool_ordinal = 8;
 }
 
 message VariableMetadataProto {
@@ -253,6 +258,12 @@ message PoolGroupProto {
   // FA payload at rank 0 and the GDN state classes at rank 1 so state
   // bytes land last on aliased arena pages.
   int32 order_rank = 5;
+  // Per entry of pool_indices, the transfer rank of the one source unit that
+  // pushes that pool (source pools paired by dst_pool_ordinal). Each such
+  // unit's entries cover the group's destination blocks once for its own
+  // pools, and expected_pushes counts one unit's streams. Empty when every
+  // source unit pushes every pool of the group.
+  repeated int32 pool_source_ranks = 6;
 }
 
 message GetMetadataResponse {

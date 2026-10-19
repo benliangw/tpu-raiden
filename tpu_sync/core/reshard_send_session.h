@@ -26,6 +26,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/core/transfer_session.h"
@@ -36,6 +37,64 @@ namespace tpu_raiden {
 
 class KVCacheManagerWithTransfer;
 class StagingBlockAllocator;
+
+// How a worker issues the D2H half of its pool-reshard sends. Read once from
+// the environment; the defaults reproduce the one-lane, per-pool issue path.
+//
+//   TPU_RAIDEN_SENDER_LANES        sends that may issue D2H at once (>= 1)
+//   TPU_RAIDEN_SENDER_LEASE_FIRST  lease every pool's staging before taking a
+//                                  lane, so a send waiting for arena slots
+//                                  does not hold the lane
+//   TPU_RAIDEN_SENDER_BATCH_ISSUE  one D2H submission for all of a send's
+//                                  pools instead of one per pool (leases
+//                                  first, like LEASE_FIRST, inside the lane
+//                                  unless LEASE_FIRST is also set)
+//   TPU_RAIDEN_SENDER_COALESCE     with BATCH_ISSUE: lease consecutive slots
+//                                  for consecutive blocks and merge copies
+//                                  adjacent on both sides
+//   TPU_RAIDEN_SENDER_TIMING       one raiden_pool_reshard_sender_timing JSON
+//                                  line per send on stderr
+struct PoolReshardSenderOptions {
+  int lanes = 1;
+  bool lease_first = false;
+  bool batch_issue = false;
+  bool coalesce = false;
+  bool timing = false;
+
+  static const PoolReshardSenderOptions& FromEnv();
+};
+
+// A counting semaphore over a worker's sends.
+class PoolReshardSenderLanes {
+ public:
+  explicit PoolReshardSenderLanes(int lanes);
+  void Acquire();
+  void Release();
+
+ private:
+  absl::Mutex mu_;
+  int free_ ABSL_GUARDED_BY(mu_);
+};
+
+// Holds at most one lane of a PoolReshardSenderLanes for one send and gives
+// it back on destruction.
+class PoolReshardSenderLaneHold {
+ public:
+  explicit PoolReshardSenderLaneHold(PoolReshardSenderLanes* lanes)
+      : lanes_(lanes) {}
+  ~PoolReshardSenderLaneHold();
+  PoolReshardSenderLaneHold(const PoolReshardSenderLaneHold&) = delete;
+  PoolReshardSenderLaneHold& operator=(const PoolReshardSenderLaneHold&) =
+      delete;
+
+  // Takes the lane unless already held; returns how long it waited.
+  absl::Duration Acquire();
+  bool held() const { return held_; }
+
+ private:
+  PoolReshardSenderLanes* const lanes_;
+  bool held_ = false;
+};
 
 // Encapsulates the producer-side state and execution logic for a single
 // push-driven pool-reshard send transfer (identified by |uuid|).
@@ -86,7 +145,15 @@ class ReshardSendSession
   std::chrono::steady_clock::time_point deadline() const { return deadline_; }
 
   // Leases host staging per pool, issues D2H copies for each pool in |plan_|,
-  // and chains async H2H peer pushes upon D2H completion.
+  // and chains async H2H peer pushes upon D2H completion. |lane| is taken
+  // before the D2H issue if the caller does not already hold it. |entry| is
+  // when the caller started the send and |lane_wait| the part of it spent
+  // waiting for the lane (both for the timing line only).
+  absl::Status ExecutePush(KVCacheManagerWithTransfer& manager,
+                           absl::Span<const int64_t> src_block_ids,
+                           const PoolReshardSenderOptions& options,
+                           PoolReshardSenderLaneHold* lane,
+                           absl::Time entry, absl::Duration lane_wait);
   absl::Status ExecutePush(KVCacheManagerWithTransfer& manager,
                            absl::Span<const int64_t> src_block_ids);
 
@@ -111,6 +178,22 @@ class ReshardSendSession
   void RecordPushCompletion(KVCacheManagerWithTransfer& manager,
                             const absl::Status& status);
   void StartPoolPush(KVCacheManagerWithTransfer& manager, size_t pool_idx);
+  // The pools this sender stages and the source blocks of each.
+  std::vector<kv_cache::KVCacheManagerBase::PoolBlockList> PoolBlockLists(
+      absl::Span<const int64_t> src_block_ids) const;
+  absl::Status LeasePool(
+      const kv_cache::KVCacheManagerBase::PoolBlockList& pool,
+      bool contiguous);
+  // One D2H per pool, each chaining its own pushes.
+  absl::Status IssuePool(KVCacheManagerWithTransfer& manager,
+                         const kv_cache::KVCacheManagerBase::PoolBlockList& pool);
+  // One D2H for every pool, chaining all pushes on its completion.
+  absl::Status IssueBatched(
+      KVCacheManagerWithTransfer& manager,
+      std::vector<kv_cache::KVCacheManagerBase::PoolBlockList> pools,
+      bool merge_adjacent);
+  void MarkD2hReady();
+  void LogTimingLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void EndOp();
   void SettleLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void ReleaseLeasesLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
@@ -136,6 +219,25 @@ class ReshardSendSession
   KVCacheManagerWithTransfer* manager_ ABSL_GUARDED_BY(mu_) = nullptr;
   bool leases_released_ ABSL_GUARDED_BY(mu_) = false;
   bool plan_unregistered_ ABSL_GUARDED_BY(mu_) = false;
+
+  // Per-send timing (PoolReshardSenderOptions::timing).
+  struct Timing {
+    bool enabled = false;
+    absl::Time start;
+    double lane_wait_ms = 0;
+    double create_ms = 0;
+    double lease_ms = 0;
+    double issue_ms = 0;
+    absl::Time d2h_ready;
+    int64_t fa_blocks = 0;
+    int64_t pools = 0;
+    int64_t copies = -1;
+    int lanes = 1;
+    bool lease_first = false;
+    bool batch_issue = false;
+    bool coalesce = false;
+  };
+  Timing timing_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace tpu_raiden

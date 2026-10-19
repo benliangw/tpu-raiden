@@ -124,6 +124,8 @@ class WorkerServiceImpl final
   absl::flat_hash_map<BufferHandle, HostBufferAllocation> buffers_
       ABSL_GUARDED_BY(mutex_);
   KVManagerHolder transfer_manager_ ABSL_GUARDED_BY(mutex_);
+  // Serializes receiver arming (PoolReshardRegisterRecv) on this worker.
+  absl::Mutex arm_mutex_;
 };
 
 }  // namespace controller

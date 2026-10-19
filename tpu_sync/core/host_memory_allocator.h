@@ -175,6 +175,17 @@ class SharedMemoryHostMemoryAllocator : public HostMemoryAllocator {
   Create(xla::PjRtClient* client, absl::string_view shm_key,
          const SharedMemoryHeader& expected_schema);
 
+  // A segment that several processes on one host fill together, one per
+  // `segment_key` (no device suffix). Each process's k-th allocation maps
+  // the segment's k-th region: the first process to ask for it creates and
+  // zeroes it, the others map the same bytes. Every process must allocate
+  // the same sequence of sizes; a different size at a position fails. The
+  // segment is never treated as warm: the caller makes `segment_key` unique
+  // to a run, so an existing segment under it belongs to a live sibling.
+  static absl::StatusOr<std::unique_ptr<SharedMemoryHostMemoryAllocator>>
+  CreateGroupShared(xla::PjRtClient* client, absl::string_view segment_key,
+                    const SharedMemoryHeader& expected_schema);
+
   // The shm_open name for this allocator's segment: `shm_key` plus an
   // optional "_<RAIDEN_SHM_SERVER_NAME>" suffix from the environment, plus
   // "_dev_<global_device_id>" when a device is given, "/"-prefixed.
@@ -242,9 +253,17 @@ class SharedMemoryHostMemoryAllocator : public HostMemoryAllocator {
   // opening the segment on its first allocation.
   absl::StatusOr<PayloadRegion*> AllocateRegion(size_t size_bytes);
 
+  // CreateGroupShared's counterparts of OpenSegment and AllocateRegion. The
+  // caller holds the segment's ScopedShmLock.
+  absl::StatusOr<Segment*> OpenGroupSegmentLocked(
+      const std::string& segment_name);
+  absl::StatusOr<PayloadRegion*> AllocateGroupRegion(size_t size_bytes);
+
   xla::PjRtClient* client_ = nullptr;
   std::string shm_key_;
   SharedMemoryHeader expected_schema_;
+  // Set by CreateGroupShared.
+  bool group_shared_ = false;
   // Keyed by segment name; absl::node_hash_map for pointer stability of the
   // values.
   absl::node_hash_map<std::string, Segment> segments_;

@@ -29,6 +29,7 @@
 #include "grpcpp/security/credentials.h"
 #include "grpcpp/support/status.h"
 #include "tpu_sync/common/grpc_util.h"
+#include "tpu_sync/core/controller/grpc_limits.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
 #include "tpu_sync/proto/controller_service.grpc.pb.h"
 #include "tpu_sync/proto/controller_service.pb.h"
@@ -43,8 +44,8 @@ RaidenControllerClient::RaidenControllerClient(
 
 RaidenControllerClient::RaidenControllerClient(absl::string_view endpoint)
     : stub_(::tpu_sync::proto::RaidenControllerService::NewStub(
-          grpc::CreateChannel(std::string(endpoint),
-                              grpc::InsecureChannelCredentials()))) {}
+          ::tpu_raiden::controller::CreateControllerChannel(
+              std::string(endpoint)))) {}
 
 absl::Status RaidenControllerClient::RegisterWorker(
     absl::string_view worker_id, absl::string_view raiden_worker_endpoint,

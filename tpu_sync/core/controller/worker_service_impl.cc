@@ -16,6 +16,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -28,6 +30,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "grpcpp/server_context.h"
 #include "grpcpp/support/status.h"
 #include "tpu_sync/common/trace.h"
@@ -64,6 +67,23 @@ bool IsH2H(::tpu_sync::rpc::MemoryType src_mem_type,
            ::tpu_sync::rpc::MemoryType dst_mem_type) {
   return src_mem_type == ::tpu_sync::rpc::MEMORY_TYPE_DRAM &&
          dst_mem_type == ::tpu_sync::rpc::MEMORY_TYPE_DRAM;
+}
+
+// TPU_RAIDEN_SENDER_TIMING (see PoolReshardSenderOptions).
+bool SenderTimingEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("TPU_RAIDEN_SENDER_TIMING");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  }();
+  return enabled;
+}
+
+int CountScheduleEntries(const ::tpu_sync::rpc::StartTransferRequest& plan) {
+  int entries = 0;
+  for (const auto& [rank, schedule] : plan.shard_push_schedules()) {
+    entries += schedule.entries_size();
+  }
+  return entries;
 }
 
 }  // namespace
@@ -514,6 +534,7 @@ grpc::Status WorkerServiceImpl::SubmitTransferProgram(
     const ::tpu_sync::proto::TransferProgramRequest* request,
     ::tpu_sync::proto::TransferProgramResponse* response) {
   RAIDEN_TRACE("WorkerService::SubmitTransferProgram");
+  const absl::Time received = absl::Now();
   // Class rejection is a dispatch failure, not an admission verdict: the
   // dormant contract classes and malformed programs fail loudly at the gRPC
   // layer so nothing mistakes them for an executed-and-failed transfer.
@@ -534,11 +555,20 @@ grpc::Status WorkerServiceImpl::SubmitTransferProgram(
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                         std::string(lowered.status().message()));
   }
+  const absl::Time lowered_at = absl::Now();
 
   // From here down the semantics are the framed door's: run the same pool
-  // executor op the listener would, and carry its verdict in-band.
-  absl::MutexLock lock(mutex_);
-  if (transfer_manager_ == nullptr) {
+  // executor op the listener would, and carry its verdict in-band. Sends run
+  // under the manager's own lanes (TPU_RAIDEN_SENDER_LANES, one by default)
+  // and arms under |arm_mutex_|, so |mutex_| only guards reading the holder.
+  // The holder object lives as long as the service; SetTransferManager
+  // replaces its contents only before the service takes transfer programs.
+  const KVManagerHolder* transfer_manager = nullptr;
+  {
+    absl::MutexLock lock(mutex_);
+    if (transfer_manager_) transfer_manager = &transfer_manager_;
+  }
+  if (transfer_manager == nullptr) {
     response->set_success(false);
     response->set_message("Transfer manager is not initialized");
     return grpc::Status::OK;
@@ -548,15 +578,31 @@ grpc::Status WorkerServiceImpl::SubmitTransferProgram(
   if (*lowering_class == core::ReshardLoweringClass::kPoolReshardSender) {
     const std::vector<int64_t> src_block_ids =
         core::DeriveSenderSourceBlockIds(*lowered);
-    status = transfer_manager_.PoolReshardPush(*lowered, src_block_ids,
+    status = transfer_manager->PoolReshardPush(*lowered, src_block_ids,
                                                lowered->parallelism());
   } else {
     const std::vector<int64_t> chip_block_ids =
         core::DeriveArmChipBlockIds(*lowered);
-    status = transfer_manager_.PoolReshardRegisterRecv(*lowered,
+    absl::MutexLock arm_lock(arm_mutex_);
+    status = transfer_manager->PoolReshardRegisterRecv(*lowered,
                                                        chip_block_ids);
   }
 
+  if (SenderTimingEnabled()) {
+    const absl::Time done = absl::Now();
+    std::fprintf(
+        stderr,
+        "{\"event\": \"raiden_worker_program_timing\", \"uuid\": %llu, "
+        "\"sender\": %d, \"entries\": %d, \"program_bytes\": %zu, "
+        "\"lower_ms\": %.3f, \"run_ms\": %.3f, \"ok\": %d}\n",
+        static_cast<unsigned long long>(lowered->uuid()),
+        *lowering_class == core::ReshardLoweringClass::kPoolReshardSender ? 1
+                                                                          : 0,
+        CountScheduleEntries(*lowered), request->ByteSizeLong(),
+        absl::ToDoubleMilliseconds(lowered_at - received),
+        absl::ToDoubleMilliseconds(done - lowered_at), status.ok() ? 1 : 0);
+    std::fflush(stderr);
+  }
   response->set_success(status.ok());
   response->set_message(status.ok() ? "SUCCESS"
                                     : std::string(status.message()));

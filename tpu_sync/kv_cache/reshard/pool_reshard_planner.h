@@ -57,6 +57,18 @@ struct PlanPoolGroup {
       expected_pushes_by_dst;
   std::vector<int64_t> dst_expected_extent_bytes;
   int32_t order_rank = 0;
+  // Head-unique tags (dst_replica_group_size > 1 on a request-global
+  // declaration): the destination block ids and extents each receiver
+  // lands, in the group's block order. Empty for replicated tags, where
+  // every receiver lands the whole group.
+  std::map<RaidenId, std::vector<int64_t>, RequestBlockRegistry::RaidenIdLess>
+      dst_device_block_ids_by_dst;
+  std::map<RaidenId, std::vector<int64_t>, RequestBlockRegistry::RaidenIdLess>
+      dst_expected_extent_bytes_by_dst;
+  // Pools paired by dst_pool_ordinal: per entry of pool_indices, the
+  // transfer rank of the source unit that pushes the pool. Empty for
+  // positional pairing, where every source unit pushes every pool.
+  std::vector<int32_t> pool_source_ranks;
 };
 
 // The pool-path subset of TransferPlan that the encoder and coordinator
@@ -105,6 +117,7 @@ struct PoolReshardPlan {
   std::map<std::string, int64_t> skipped_pool_counts;
   std::vector<int64_t> dst_expected_extent_bytes;
   std::vector<PlanPoolGroup> pool_groups;
+  int32_t dst_replica_group_size = 1;
   bool skip_d2h = false;
   // Receiver pool addresses per destination unit, filled by the coordinator
   // from the receivers' arm replies and forwarded to senders.
@@ -131,6 +144,16 @@ struct PlanRequest {
   // dst_skip_bytes[i] of tag i's global destination byte space, re-based
   // onto that tag's destination block list. Page-multiple, v1-only.
   std::vector<int64_t> dst_skip_bytes;
+  // Head-unique transfer. Destination units form consecutive groups of this
+  // size whose members hold the same KV (the replicas of one KV head), and
+  // every source span is routed to one destination (dst_unit_ordinal >= 0,
+  // the replica with the sender's own ordinal). Of a request-global (v1)
+  // declaration the planner keeps, for destination page p, only the span
+  // routed to replica p % size of its group; the other replicas of the page
+  // are dropped from the plan and the receivers copy them over ICI after
+  // landing. Page-indexed (v0) declarations keep per-destination coverage.
+  // 1 (default) = every receiver lands the whole transfer.
+  int32_t dst_replica_group_size = 1;
 };
 
 // _build_byte_span_plan_claimed: validates, claims the registration

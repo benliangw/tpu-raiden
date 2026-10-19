@@ -35,7 +35,10 @@ namespace kv_cache {
 //   evicted.
 // - Features exact MRU promotion on `Get` and fast LRU eviction on `Evict`.
 // - Exposes `Peek` to read values without perturbing LRU order.
-enum class NodeLocation { kLru, kPinned, kCandidate };
+// - `Demote` queues an entry for eviction ahead of the whole active list while
+//   leaving it visible to lookups: demoted entries are evicted oldest-demoted
+//   first, before any undemoted entry.
+enum class NodeLocation { kLru, kPinned, kCandidate, kDemoted };
 
 template <typename Key, typename Value>
 class LRUCache {
@@ -65,7 +68,12 @@ class LRUCache {
     return capacity_ > pinned_list_.size() ? capacity_ - pinned_list_.size()
                                            : 0;
   }
-  size_t active_size() const { return lru_list_.size() + pinned_list_.size(); }
+  size_t active_size() const {
+    return lru_list_.size() + pinned_list_.size() + demoted_list_.size();
+  }
+
+  // Returns the number of demoted entries still visible to lookups.
+  size_t demoted_size() const { return demoted_list_.size(); }
 
   // Returns true if the cache is completely empty.
   bool empty() const { return map_.empty(); }
@@ -82,6 +90,7 @@ class LRUCache {
     lru_list_.clear();
     pinned_list_.clear();
     evict_candidate_list_.clear();
+    demoted_list_.clear();
   }
 
   // Inserts or updates a key-value pair.
@@ -205,11 +214,29 @@ class LRUCache {
       } else if (it->second->location == NodeLocation::kCandidate) {
         pinned_list_.splice(pinned_list_.begin(), evict_candidate_list_,
                             it->second);
+      } else if (it->second->location == NodeLocation::kDemoted) {
+        pinned_list_.splice(pinned_list_.begin(), demoted_list_, it->second);
       }
       it->second->location = NodeLocation::kPinned;
     }
     it->second->pin_count++;
     return &(it->second->value);
+  }
+
+  // Queues an unpinned active entry for eviction ahead of every undemoted
+  // entry, at the back of the demoted queue, so demoted entries leave oldest
+  // first. The entry stays visible to Peek and Contains; any later use (Get,
+  // Pin, Put) returns it to the active list. Pinned entries, candidates and
+  // entries already demoted are left as they are. Returns true if the entry
+  // was moved.
+  bool Demote(const Key& key) {
+    auto it = map_.find(key);
+    if (it == map_.end() || it->second->location != NodeLocation::kLru) {
+      return false;
+    }
+    demoted_list_.splice(demoted_list_.end(), lru_list_, it->second);
+    it->second->location = NodeLocation::kDemoted;
+    return true;
   }
 
   // Increments the reference pin count for the given key.
@@ -259,14 +286,19 @@ class LRUCache {
   // first).
   std::vector<Key> GetEvictableKeys(size_t count) const {
     std::vector<Key> keys;
-    keys.reserve(
-        std::min(count, evict_candidate_list_.size() + lru_list_.size()));
+    keys.reserve(std::min(count, evict_candidate_list_.size() +
+                                     demoted_list_.size() + lru_list_.size()));
     // 1. Scan evict_candidate_list_ first (oldest first, i.e. front to back)
     for (auto it = evict_candidate_list_.begin();
          it != evict_candidate_list_.end() && keys.size() < count; ++it) {
       keys.push_back(it->key);
     }
-    // 2. Scan lru_list_ (oldest first, i.e. back to front)
+    // 2. Then the demoted queue, oldest demoted first.
+    for (auto it = demoted_list_.begin();
+         it != demoted_list_.end() && keys.size() < count; ++it) {
+      keys.push_back(it->key);
+    }
+    // 3. Scan lru_list_ (oldest first, i.e. back to front)
     if (keys.size() < count) {
       for (auto it = lru_list_.rbegin();
            it != lru_list_.rend() && keys.size() < count; ++it) {
@@ -288,14 +320,24 @@ class LRUCache {
       lru_list_.erase(it->second);
     } else if (it->second->location == NodeLocation::kCandidate) {
       evict_candidate_list_.erase(it->second);
+    } else if (it->second->location == NodeLocation::kDemoted) {
+      demoted_list_.erase(it->second);
     }
     map_.erase(it);
     return true;
   }
 
-  // Evicts the least recently used, unpinned key-value pair to candidate list.
-  // Returns the evicted pair if successful, or std::nullopt.
+  // Moves the oldest demoted entry, or with none demoted the least recently
+  // used unpinned entry, to the candidate list. Returns the evicted pair if
+  // successful, or std::nullopt.
   std::optional<std::pair<Key, Value>> Evict() {
+    if (!demoted_list_.empty()) {
+      auto it = demoted_list_.begin();
+      it->location = NodeLocation::kCandidate;
+      evict_candidate_list_.splice(evict_candidate_list_.end(), demoted_list_,
+                                   it);
+      return std::make_pair(it->key, it->value);
+    }
     if (lru_list_.empty()) {
       return std::nullopt;
     }
@@ -338,6 +380,9 @@ class LRUCache {
       } else if (node_it->location == NodeLocation::kCandidate) {
         lru_list_.splice(lru_list_.begin(), evict_candidate_list_, node_it);
         node_it->location = NodeLocation::kLru;
+      } else if (node_it->location == NodeLocation::kDemoted) {
+        lru_list_.splice(lru_list_.begin(), demoted_list_, node_it);
+        node_it->location = NodeLocation::kLru;
       }
     }
   }
@@ -352,6 +397,9 @@ class LRUCache {
       } else if (node_it->location == NodeLocation::kCandidate) {
         lru_list_.splice(lru_list_.end(), evict_candidate_list_, node_it);
         node_it->location = NodeLocation::kLru;
+      } else if (node_it->location == NodeLocation::kDemoted) {
+        lru_list_.splice(lru_list_.end(), demoted_list_, node_it);
+        node_it->location = NodeLocation::kLru;
       }
     }
   }
@@ -360,6 +408,8 @@ class LRUCache {
   std::list<CacheNode> lru_list_;
   std::list<CacheNode> pinned_list_;
   std::list<CacheNode> evict_candidate_list_;
+  // Demoted entries, oldest demoted at the front; evicted before lru_list_.
+  std::list<CacheNode> demoted_list_;
   absl::flat_hash_map<Key, typename std::list<CacheNode>::iterator> map_;
 };
 

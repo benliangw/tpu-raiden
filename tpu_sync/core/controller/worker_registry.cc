@@ -30,6 +30,7 @@
 #include "absl/time/time.h"
 #include "grpcpp/create_channel.h"
 #include "grpcpp/security/credentials.h"
+#include "tpu_sync/core/controller/grpc_limits.h"
 #include "tpu_sync/core/controller/worker_service_client.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
 
@@ -52,8 +53,8 @@ absl::Status WorkerRegistry::RegisterWorker(const WorkerRegistration& reg) {
   WorkerRegistration entry = reg;
   if (entry.worker_service_client == nullptr &&
       !entry.raiden_worker_endpoint.empty()) {
-    auto channel = grpc::CreateChannel(entry.raiden_worker_endpoint,
-                                       grpc::InsecureChannelCredentials());
+    auto channel = ::tpu_raiden::controller::CreateControllerChannel(
+        entry.raiden_worker_endpoint);
     entry.worker_service_client =
         std::make_shared<::tpu_raiden::controller::WorkerServiceClient>(
             std::move(channel));

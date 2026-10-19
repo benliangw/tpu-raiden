@@ -18,11 +18,14 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
@@ -241,6 +244,51 @@ TEST(ReshardSendSessionTest, IgnoresReceiverCoverageGap) {
   EXPECT_TRUE(ReshardSendSessionTestPeer::ValidatePlan(base, plan,
                                                        std::vector<int64_t>{0})
                   .ok());
+}
+
+TEST(PoolReshardSenderLanesTest, AdmitsUpToLanesSendsAtOnce) {
+  PoolReshardSenderLanes lanes(2);
+  PoolReshardSenderLaneHold first(&lanes);
+  std::optional<PoolReshardSenderLaneHold> second;
+  second.emplace(&lanes);
+  first.Acquire();
+  second->Acquire();
+  EXPECT_TRUE(first.held());
+  EXPECT_TRUE(second->held());
+  // A second Acquire on a held lane does not take another one.
+  EXPECT_EQ(first.Acquire(), absl::ZeroDuration());
+
+  absl::Notification third_started;
+  absl::Notification third_acquired;
+  std::thread third([&] {
+    PoolReshardSenderLaneHold hold(&lanes);
+    third_started.Notify();
+    hold.Acquire();
+    third_acquired.Notify();
+  });
+  third_started.WaitForNotification();
+  EXPECT_FALSE(third_acquired.WaitForNotificationWithTimeout(
+      absl::Milliseconds(50)));
+  // Destroying a hold returns its lane.
+  second.reset();
+  EXPECT_TRUE(third_acquired.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  third.join();
+}
+
+TEST(PoolReshardSenderLanesTest, ZeroLanesMeansOne) {
+  PoolReshardSenderLanes lanes(0);
+  PoolReshardSenderLaneHold hold(&lanes);
+  hold.Acquire();
+  EXPECT_TRUE(hold.held());
+}
+
+TEST(PoolReshardSenderOptionsTest, DefaultsKeepOneLanePerPoolIssue) {
+  const PoolReshardSenderOptions options;
+  EXPECT_EQ(options.lanes, 1);
+  EXPECT_FALSE(options.lease_first);
+  EXPECT_FALSE(options.batch_issue);
+  EXPECT_FALSE(options.coalesce);
+  EXPECT_FALSE(options.timing);
 }
 
 }  // namespace

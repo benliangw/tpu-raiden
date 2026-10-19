@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -426,6 +427,84 @@ TEST(LRUCacheTest, ConstPeekEnforcesConstAccess) {
   EXPECT_EQ(*val, "one");
   static_assert(std::is_same_v<decltype(const_cache.Peek(1)), const std::string*>);
   static_assert(std::is_same_v<decltype(cache.Peek(1)), const std::string*>);
+}
+
+// Demoted entries leave before every undemoted one, oldest demoted first,
+// and stay visible to Peek and Contains until then.
+TEST(LRUCacheTest, DemotedEntriesEvictFirstInDemoteOrder) {
+  LRUCache<int, std::string> cache(4);
+  cache.Put(1, "one");
+  cache.Put(2, "two");
+  cache.Put(3, "three");
+  cache.Put(4, "four");
+
+  EXPECT_TRUE(cache.Demote(3));
+  EXPECT_TRUE(cache.Demote(4));
+  EXPECT_FALSE(cache.Demote(4));
+  EXPECT_EQ(cache.demoted_size(), 2);
+  EXPECT_TRUE(cache.Contains(3));
+  ASSERT_NE(cache.Peek(4), nullptr);
+
+  // 1 is the least recently used, but 3 was demoted first.
+  auto evicted = cache.Put(5, "five");
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->first, 3);
+  evicted = cache.Put(6, "six");
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->first, 4);
+  evicted = cache.Put(7, "seven");
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->first, 1);
+}
+
+TEST(LRUCacheTest, EvictableKeysListDemotedBeforeActive) {
+  LRUCache<int, std::string> cache(4);
+  cache.Put(1, "one");
+  cache.Put(2, "two");
+  cache.Put(3, "three");
+  cache.Demote(2);
+  EXPECT_EQ(cache.GetEvictableKeys(3), (std::vector<int>{2, 1, 3}));
+}
+
+TEST(LRUCacheTest, DemoteLeavesPinnedAndCandidatesAlone) {
+  LRUCache<int, std::string> cache(2);
+  cache.Put(1, "one");
+  cache.Put(2, "two");
+  ASSERT_TRUE(cache.Pin(1));
+  EXPECT_FALSE(cache.Demote(1));
+  cache.Put(3, "three");  // 2 becomes a candidate
+  EXPECT_EQ(cache.GetEvictCandidateKeys(), (std::vector<int>{2}));
+  EXPECT_FALSE(cache.Demote(2));
+  EXPECT_FALSE(cache.Demote(42));
+  EXPECT_EQ(cache.demoted_size(), 0);
+}
+
+// Any use of a demoted entry puts it back in the active list.
+TEST(LRUCacheTest, UseReturnsDemotedEntryToActiveList) {
+  LRUCache<int, std::string> cache(3);
+  cache.Put(1, "one");
+  cache.Put(2, "two");
+  cache.Put(3, "three");
+  cache.Demote(1);
+  cache.Demote(2);
+  ASSERT_NE(cache.Get(1), nullptr);
+  ASSERT_NE(cache.GetAndPin(2), nullptr);
+  EXPECT_EQ(cache.demoted_size(), 0);
+  EXPECT_TRUE(cache.Unpin(2));
+  // 3 is now the least recently used.
+  auto evicted = cache.Put(4, "four");
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(evicted->first, 3);
+}
+
+TEST(LRUCacheTest, EraseRemovesDemotedEntry) {
+  LRUCache<int, std::string> cache(2);
+  cache.Put(1, "one");
+  cache.Demote(1);
+  EXPECT_TRUE(cache.Erase(1));
+  EXPECT_FALSE(cache.Contains(1));
+  EXPECT_EQ(cache.demoted_size(), 0);
+  EXPECT_EQ(cache.active_size(), 0);
 }
 
 }  // namespace

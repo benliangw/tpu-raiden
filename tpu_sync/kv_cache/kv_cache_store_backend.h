@@ -205,6 +205,14 @@ class KVCacheStoreBackend {
   // an error; unpinning them is a no-op.
   virtual void Release(absl::Span<const std::string> block_hashes) = 0;
 
+  // Queues unpinned, resident entries for eviction ahead of every other entry,
+  // oldest demoted first, without removing them: until evicted they still
+  // answer lookups. Returns how many entries were queued. Tiers without an
+  // eviction order queue nothing.
+  virtual size_t Demote(absl::Span<const std::string> block_hashes) {
+    return 0;
+  }
+
   // Returns current pin count for a single hash (0 if absent).
   virtual int GetPinCount(const std::string& hash) const = 0;
 

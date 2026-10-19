@@ -105,18 +105,34 @@ TorchKVCacheManager::UnpackedLayers TorchKVCacheManager::UnpackLayers(
   return unpacked;
 }
 
+namespace {
+
+// The number of host pool buffers a manager allocates: one per block array
+// and shard.
+template <typename T>
+size_t CountShards(const std::vector<std::vector<T>>& layers) {
+  size_t count = 0;
+  for (const auto& layer : layers) {
+    count += layer.size();
+  }
+  return count;
+}
+
+}  // namespace
+
 TorchKVCacheManager::TorchKVCacheManager(
     const std::vector<std::vector<at::Tensor>>& device_tensors,
     std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
     bool unsafe_skip_buffer_lock, int parallelism, int64_t node_id,
-    bool enable_shm)
+    bool enable_shm, std::optional<std::string> shm_group_key)
     : TorchKVCacheManager(UnpackLayers(device_tensors, unsafe_skip_buffer_lock),
                           local_port, host_blocks_to_allocate,
                           unsafe_skip_buffer_lock, parallelism, node_id,
                           /*local_control_port=*/-1,
                           /*max_blocks=*/0, /*num_slots=*/0,
                           /*timeout_s=*/120.0,
-                          /*kv_caches=*/{}, enable_shm) {}
+                          /*kv_caches=*/{}, enable_shm,
+                          std::move(shm_group_key)) {}
 
 TorchKVCacheManager::TorchKVCacheManager(
     const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
@@ -136,7 +152,8 @@ TorchKVCacheManager::TorchKVCacheManager(
     std::optional<int> host_blocks_to_allocate, bool unsafe_skip_buffer_lock,
     int parallelism, int64_t node_id, int64_t local_control_port,
     int64_t max_blocks, int64_t num_slots, double timeout_s,
-    std::vector<at::Tensor> kv_caches, bool enable_shm)
+    std::vector<at::Tensor> kv_caches, bool enable_shm,
+    std::optional<std::string> shm_group_key)
     : KVCacheManagerWithTransfer(
           unpacked.buffers,
           unpacked.has_logical_metadata ? unpacked.logical_slice_byte_size : 0,
@@ -147,17 +164,24 @@ TorchKVCacheManager::TorchKVCacheManager(
           parallelism,
           // The same resolution the KVCacheManagerWithTransfer base applies,
           // so the segment identity records the pool size actually allocated.
-          CreateHostMemoryAllocator(
-              unpacked.client, enable_shm,
-              host_blocks_to_allocate.has_value()
-                  ? static_cast<int64_t>(*host_blocks_to_allocate)
-                  : num_slots * max_blocks,
-              (unpacked.buffers.empty() || unpacked.buffers[0].empty() ||
-               unpacked.buffers[0][0].buffer == nullptr)
-                  ? 0
-                  : unpacked.buffers[0][0]
-                        .buffer->GetOnDeviceSizeInBytes()
-                        .value_or(0)),
+          shm_group_key.has_value()
+              ? CreateGroupSharedHostMemoryAllocator(
+                    unpacked.client, *shm_group_key,
+                    host_blocks_to_allocate.has_value()
+                        ? static_cast<int64_t>(*host_blocks_to_allocate)
+                        : num_slots * max_blocks,
+                    CountShards(unpacked.buffers))
+              : CreateHostMemoryAllocator(
+                    unpacked.client, enable_shm,
+                    host_blocks_to_allocate.has_value()
+                        ? static_cast<int64_t>(*host_blocks_to_allocate)
+                        : num_slots * max_blocks,
+                    (unpacked.buffers.empty() || unpacked.buffers[0].empty() ||
+                     unpacked.buffers[0][0].buffer == nullptr)
+                        ? 0
+                        : unpacked.buffers[0][0]
+                              .buffer->GetOnDeviceSizeInBytes()
+                              .value_or(0)),
 
           node_id, local_control_port, max_blocks, num_slots, timeout_s),
       kv_caches_(std::move(kv_caches)),
@@ -313,10 +337,12 @@ KVCacheManager::KVCacheManager(
     std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
     bool unsafe_skip_buffer_lock, int parallelism, int raiden_worker_port,
     std::optional<std::string> raiden_controller_address,
-    std::optional<std::string> worker_id, int64_t node_id, bool enable_shm)
+    std::optional<std::string> worker_id, int64_t node_id, bool enable_shm,
+    std::optional<std::string> shm_group_key)
     : torch_manager_(std::make_unique<TorchKVCacheManager>(
           device_tensors, local_port, host_blocks_to_allocate,
-          unsafe_skip_buffer_lock, parallelism, node_id, enable_shm)) {
+          unsafe_skip_buffer_lock, parallelism, node_id, enable_shm,
+          std::move(shm_group_key))) {
   StartGrpcServer(raiden_worker_port, raiden_controller_address, worker_id);
 }
 

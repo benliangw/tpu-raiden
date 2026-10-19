@@ -314,6 +314,18 @@ SharedMemoryHostMemoryAllocator::Create(
       new SharedMemoryHostMemoryAllocator(client, shm_key, expected_schema));
 }
 
+absl::StatusOr<std::unique_ptr<SharedMemoryHostMemoryAllocator>>
+SharedMemoryHostMemoryAllocator::CreateGroupShared(
+    xla::PjRtClient* client, absl::string_view segment_key,
+    const SharedMemoryHeader& expected_schema) {
+  absl::StatusOr<std::unique_ptr<SharedMemoryHostMemoryAllocator>> allocator =
+      Create(client, segment_key, expected_schema);
+  if (allocator.ok()) {
+    (*allocator)->group_shared_ = true;
+  }
+  return allocator;
+}
+
 SharedMemoryHostMemoryAllocator::SharedMemoryHostMemoryAllocator(
     xla::PjRtClient* client, absl::string_view shm_key,
     const SharedMemoryHeader& expected_schema)
@@ -483,8 +495,150 @@ SharedMemoryHostMemoryAllocator::OpenSegment(const std::string& segment_name,
   return &segment;
 }
 
+absl::StatusOr<SharedMemoryHostMemoryAllocator::Segment*>
+SharedMemoryHostMemoryAllocator::OpenGroupSegmentLocked(
+    const std::string& segment_name) {
+  int fd = shm_open(segment_name.c_str(), O_CREAT | O_RDWR, 0666);
+  if (fd < 0) {
+    return absl::InternalError(absl::StrCat("shm_open failed on segment ",
+                                            segment_name, ": ",
+                                            std::strerror(errno)));
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    absl::Status status = absl::InternalError(absl::StrCat(
+        "fstat failed on shm segment ", segment_name, ": ",
+        std::strerror(errno)));
+    close(fd);
+    return status;
+  }
+  // The creator sizes the header page before releasing the lock, so a
+  // smaller file is one this process creates now.
+  const bool fresh = st.st_size < static_cast<off_t>(kPayloadOffset);
+  if (fresh) {
+    absl::Status reserved =
+        ReserveSegmentRange(fd, 0, kPayloadOffset, segment_name);
+    if (!reserved.ok()) {
+      close(fd);
+      return reserved;
+    }
+  }
+  void* header_ptr = mmap(nullptr, kPayloadOffset, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, fd, 0);
+  if (header_ptr == MAP_FAILED) {
+    close(fd);
+    return absl::ResourceExhaustedError(absl::StrCat(
+        "mmap failed on shm segment ", segment_name, ": ",
+        std::strerror(errno)));
+  }
+  auto* header = static_cast<SharedMemoryHeader*>(header_ptr);
+  if (fresh) {
+    std::memcpy(header, &expected_schema_, sizeof(SharedMemoryHeader));
+    header->total_payload_bytes = 0;
+    header->reference_count = 1;
+    header->region_count = 0;
+  } else if (!HeaderMatchesSchema(*header, expected_schema_)) {
+    munmap(header_ptr, kPayloadOffset);
+    close(fd);
+    return absl::FailedPreconditionError(absl::StrCat(
+        "shm segment ", segment_name,
+        " is shared by a pool of a different geometry"));
+  } else {
+    header->reference_count++;
+  }
+  Segment& segment = segments_[segment_name];
+  segment.fd = fd;
+  segment.warm = false;
+  segment.recovered_region_count = 0;
+  segment.header = header;
+  return &segment;
+}
+
+absl::StatusOr<SharedMemoryHostMemoryAllocator::PayloadRegion*>
+SharedMemoryHostMemoryAllocator::AllocateGroupRegion(size_t size_bytes) {
+  const size_t aligned_size = (size_bytes + 4095) & ~4095;
+  const std::string segment_name =
+      ComposeSegmentName(shm_key_, std::nullopt);
+  // Held across the open and the region-table update, so the processes of a
+  // group agree on which of them creates each region.
+  absl::StatusOr<ScopedShmLock> lock = ScopedShmLock::Acquire(segment_name);
+  if (!lock.ok()) {
+    return lock.status();
+  }
+  Segment* segment;
+  auto it = segments_.find(segment_name);
+  if (it != segments_.end()) {
+    segment = &it->second;
+  } else {
+    absl::StatusOr<Segment*> opened = OpenGroupSegmentLocked(segment_name);
+    if (!opened.ok()) {
+      return opened.status();
+    }
+    segment = *opened;
+  }
+
+  const uint32_t index = segment->alloc_index;
+  const size_t region_offset = kPayloadOffset + segment->payload_cursor;
+  SharedMemoryHeader* header = segment->header;
+  const bool append = index >= header->region_count;
+  if (!append) {
+    if (header->region_sizes[index] != aligned_size) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "shm segment ", segment_name, " holds a ",
+          header->region_sizes[index], "-byte region at position ", index,
+          " but this process requests ", aligned_size,
+          " bytes there: the processes sharing it allocate different "
+          "sequences"));
+    }
+  } else {
+    if (index != header->region_count) {
+      return absl::InternalError(absl::StrCat(
+          "shm segment ", segment_name, " records ", header->region_count,
+          " regions but this process is at position ", index));
+    }
+    if (index >= kMaxShmRegions) {
+      return absl::ResourceExhaustedError(absl::StrCat(
+          "shm segment ", segment_name, " cannot record more than ",
+          kMaxShmRegions, " regions"));
+    }
+    absl::Status reserved = ReserveSegmentRange(segment->fd, region_offset,
+                                                aligned_size, segment_name);
+    if (!reserved.ok()) {
+      return reserved;
+    }
+    header->region_sizes[index] = aligned_size;
+    header->region_count = index + 1;
+    if (segment->payload_cursor + aligned_size > header->total_payload_bytes) {
+      header->total_payload_bytes = segment->payload_cursor + aligned_size;
+    }
+  }
+
+  void* ptr = mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   segment->fd, region_offset);
+  if (ptr == MAP_FAILED) {
+    return absl::ResourceExhaustedError(absl::StrCat(
+        "mmap failed on shm segment ", segment_name, ": ",
+        std::strerror(errno)));
+  }
+  if (append) {
+    // First touch by the creating process places the pages under its NUMA
+    // mempolicy; the processes that map the region later reuse them.
+    volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < aligned_size; i += 4096) {
+      p[i] = 0;
+    }
+  }
+  segment->payload_cursor += aligned_size;
+  segment->alloc_index = index + 1;
+  segment->regions.push_back(PayloadRegion{ptr, aligned_size, false});
+  return &segment->regions.back();
+}
+
 absl::StatusOr<SharedMemoryHostMemoryAllocator::PayloadRegion*>
 SharedMemoryHostMemoryAllocator::AllocateRegion(size_t size_bytes) {
+  if (group_shared_) {
+    return AllocateGroupRegion(size_bytes);
+  }
   const size_t aligned_size = (size_bytes + 4095) & ~4095;
   const std::string segment_name = ComposeSegmentName(
       shm_key_, g_current_device != nullptr

@@ -18,8 +18,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
@@ -86,6 +88,67 @@ std::string JsonFloat(double value) {
   char buf[64];
   std::snprintf(buf, sizeof(buf), "%.6f", value);
   return buf;
+}
+
+// TPU_RAIDEN_SENDER_TRIM_ADDRS: a sender's request carries the receiver
+// addresses of the peers and blocks its own schedule pushes to, instead of
+// every receiver's full slot table.
+bool TrimSenderReceiverAddrs() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("TPU_RAIDEN_SENDER_TRIM_ADDRS");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  }();
+  return enabled;
+}
+
+// Copies into |start_req| the receiver addresses |target|'s pushes resolve:
+// per destination peer its schedule names, the pools of the entries' groups
+// (destination index space, as the receivers report them) with only the
+// blocks those entries land in. A pool whose slot table would come out empty
+// keeps the whole table, since an empty table means identity placement.
+void AddTrimmedReceiverAddrs(const PoolReshardPlan& plan, const RaidenId& target,
+                             tpu_sync::rpc::StartTransferRequest& start_req) {
+  auto schedule_it = plan.schedules.find(target);
+  if (schedule_it == plan.schedules.end()) return;
+  // peer -> destination pool index -> destination blocks.
+  std::map<std::string, std::map<int32_t, std::set<int64_t>>> needed;
+  for (const ScheduleEntry& entry : schedule_it->second) {
+    if (entry.pool_group < 0 ||
+        static_cast<size_t>(entry.pool_group) >= plan.pool_groups.size()) {
+      continue;
+    }
+    auto& pools = needed[entry.dst_peer];
+    for (int32_t pool_idx : plan.pool_groups[entry.pool_group].pool_indices) {
+      pools[pool_idx].insert(entry.dst_block_id);
+    }
+  }
+  for (const auto& [unit, addrs] : plan.receiver_addrs) {
+    const std::string& peer = plan.dst_peers.at(unit);
+    auto peer_it = needed.find(peer);
+    if (peer_it == needed.end()) continue;
+    tpu_sync::rpc::ReceiverAddrsProto& out =
+        (*start_req.mutable_receiver_addrs())[peer];
+    for (const auto& [pool_idx, pool_addrs] : addrs.pools()) {
+      auto blocks_it = peer_it->second.find(pool_idx);
+      if (blocks_it == peer_it->second.end()) continue;
+      tpu_sync::rpc::PoolHostAddrsProto& pool_out =
+          (*out.mutable_pools())[pool_idx];
+      *pool_out.mutable_host_base_addrs() = pool_addrs.host_base_addrs();
+      pool_out.set_block_stride_bytes(pool_addrs.block_stride_bytes());
+      pool_out.set_num_blocks(pool_addrs.num_blocks());
+      if (pool_addrs.host_slot_by_block().empty()) continue;
+      for (int64_t block : blocks_it->second) {
+        auto slot_it = pool_addrs.host_slot_by_block().find(block);
+        if (slot_it != pool_addrs.host_slot_by_block().end()) {
+          (*pool_out.mutable_host_slot_by_block())[block] = slot_it->second;
+        }
+      }
+      if (pool_out.host_slot_by_block().empty()) {
+        *pool_out.mutable_host_slot_by_block() =
+            pool_addrs.host_slot_by_block();
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -158,13 +221,36 @@ tpu_sync::rpc::StartTransferRequest BuildStartTransferForTarget(
   start_req.set_skip_d2h(plan.skip_d2h);
   // Pool plans leave skip_tiling empty: absent map on the wire.
 
+  // A receiver of a head-unique tag lands its own pages only: its group
+  // lists carry that subset (the schedule filtered to its endpoint covers
+  // exactly those), and its block count follows. Senders and replicated
+  // tags carry the whole group.
+  int64_t receiver_block_count = 0;
   for (const PlanPoolGroup& group : plan.pool_groups) {
     tpu_sync::rpc::PoolGroupProto* group_proto = start_req.add_pool_groups();
     for (int32_t index : group.pool_indices) {
       const int32_t local = local_pool_index(index);
       if (local >= 0) group_proto->add_pool_indices(local);
     }
-    for (int64_t block_id : group.dst_device_block_ids) {
+    // A receiver validates each claiming source's coverage and streams on
+    // its own; a sender pushes only the pools it holds and needs no map.
+    if (is_receiver) {
+      for (int32_t rank : group.pool_source_ranks) {
+        group_proto->add_pool_source_ranks(rank);
+      }
+    }
+    const std::vector<int64_t>* group_dst_ids = &group.dst_device_block_ids;
+    const std::vector<int64_t>* group_extents =
+        &group.dst_expected_extent_bytes;
+    if (is_receiver) {
+      auto own_ids = group.dst_device_block_ids_by_dst.find(target);
+      if (own_ids != group.dst_device_block_ids_by_dst.end()) {
+        group_dst_ids = &own_ids->second;
+        group_extents = &group.dst_expected_extent_bytes_by_dst.at(target);
+      }
+    }
+    receiver_block_count += static_cast<int64_t>(group_dst_ids->size());
+    for (int64_t block_id : *group_dst_ids) {
       group_proto->add_dst_device_block_ids(block_id);
     }
     int32_t expected_pushes = 0;
@@ -182,10 +268,13 @@ tpu_sync::rpc::StartTransferRequest BuildStartTransferForTarget(
       }
     }
     group_proto->set_expected_pushes(expected_pushes);
-    for (int64_t extent : group.dst_expected_extent_bytes) {
+    for (int64_t extent : *group_extents) {
       group_proto->add_dst_expected_extent_bytes(extent);
     }
     group_proto->set_order_rank(group.order_rank);
+  }
+  if (is_receiver) {
+    start_req.set_expected_block_count(receiver_block_count);
   }
 
   auto entries_to_proto =
@@ -238,8 +327,12 @@ tpu_sync::rpc::StartTransferRequest BuildStartTransferForTarget(
     }
   }
   if (is_sender) {
-    for (const auto& [unit, addrs] : plan.receiver_addrs) {
-      (*start_req.mutable_receiver_addrs())[plan.dst_peers.at(unit)] = addrs;
+    if (!is_receiver && TrimSenderReceiverAddrs()) {
+      AddTrimmedReceiverAddrs(plan, target, start_req);
+    } else {
+      for (const auto& [unit, addrs] : plan.receiver_addrs) {
+        (*start_req.mutable_receiver_addrs())[plan.dst_peers.at(unit)] = addrs;
+      }
     }
   }
 
@@ -396,6 +489,7 @@ absl::Status ReshardCoordinator::ExecutePoolReshard(
   plan_request.parallelism = args.parallelism;
   plan_request.dst_block_counts = args.dst_block_counts;
   plan_request.dst_skip_bytes = args.dst_skip_bytes;
+  plan_request.dst_replica_group_size = args.dst_replica_group_size;
 
   // _build_pool_reshard_plan: claim under a unique owner; abandon on any
   // planning failure.
@@ -459,6 +553,7 @@ absl::Status ReshardCoordinator::ExecutePoolReshard(
   // Dispatch the senders in parallel, joining before the RPC returns
   // (Python gathers the same fan-out on its per-connection event loop).
   const int64_t sender_dispatch_ns = MonotonicNs();
+  int64_t sender_compile_ns = 0;
   std::vector<absl::Status> sender_status(plan.src_units.size());
   if (delivery_.mode == WorkerDelivery::Mode::kController) {
     if (delivery_.controller == nullptr) {
@@ -481,8 +576,10 @@ absl::Status ReshardCoordinator::ExecutePoolReshard(
         continue;
       }
       const std::string worker_id = absl::StrCat("worker_", key_it->second);
+      const int64_t compile_start_ns = MonotonicNs();
       auto compiled =
           core::CompileStartTransfer(BuildStartTransferForTarget(plan, unit));
+      sender_compile_ns += MonotonicNs() - compile_start_ns;
       if (!compiled.ok()) {
         sender_status[i] = compiled.status();
         continue;
@@ -553,6 +650,7 @@ absl::Status ReshardCoordinator::ExecutePoolReshard(
       ", \"destination_units\": ", plan.dst_units.size(),
       ", \"event\": \"raiden_pool_reshard_senders_dispatched\"",
       ", \"expected_pushes_per_pool\": ", plan.expected_pushes_per_pool,
+      ", \"dst_replica_group_size\": ", plan.dst_replica_group_size,
       ", \"num_tokens\": ", plan.num_tokens, ", \"plan_build_ms\": ",
       JsonFloat((plan_build_end_ns - plan_build_start_ns) / 1e6),
       ", \"receiver_arm_ack_monotonic_ns\": ", receiver_arm_ack_ns,
@@ -560,6 +658,7 @@ absl::Status ReshardCoordinator::ExecutePoolReshard(
       JsonFloat((receiver_arm_ack_ns - receiver_arm_start_ns) / 1e6),
       ", \"receiver_armed_before_sender_dispatch\": true", ", \"req_id\": \"",
       JsonEscape(plan.req_id), "\"",
+      ", \"sender_compile_ms\": ", JsonFloat(sender_compile_ns / 1e6),
       ", \"sender_dispatch_monotonic_ns\": ", sender_dispatch_ns,
       ", \"sender_dispatch_ms\": ",
       JsonFloat((sender_dispatch_end_ns - sender_dispatch_ns) / 1e6),

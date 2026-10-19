@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -146,8 +147,14 @@ class RaidenController {
       absl::Span<const Buffer> staging_host_buffers = {},
       absl::Span<const int64_t> copy_sizes = {});
 
+  // Restricts local device-to-host transfers in the broadcast TransferBuffers
+  // to the workers with these node ids; every other transfer still reaches
+  // every worker. Empty (the default) applies no restriction.
+  void SetD2hWriterNodeIds(absl::Span<const int64_t> node_ids);
+
   // Broadcast transfer to all registered workers (staging_host_buffers as
-  // above).
+  // above), narrowed for local device-to-host transfers by
+  // SetD2hWriterNodeIds.
   tsl::Future<> TransferBuffers(
       absl::Span<const Buffer> src_buffers,
       absl::Span<const Buffer> dst_buffers,
@@ -301,6 +308,7 @@ class RaidenController {
   mutable absl::Mutex mutex_;
   std::unique_ptr<kv_cache::LogicalBlockManager> block_manager_
       ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_set<int64_t> d2h_writer_node_ids_ ABSL_GUARDED_BY(mutex_);
   std::string raiden_controller_address_;
 
   // Issues the pull for an in-flight read and chains the release. Runs on a

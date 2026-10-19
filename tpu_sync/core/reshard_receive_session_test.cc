@@ -438,5 +438,70 @@ TEST(ReshardReceiveSessionTest, GroupScopesDestinationBlocks) {
                 "outside its group");
 }
 
+// Two source ranks each push one of the group's two pools (pools paired by
+// dst_pool_ordinal): each rank covers the group's block once for its own
+// pool, and each pool expects one rank's streams.
+StartTransferRequest ClaimedPoolsPlan(int64_t uuid) {
+  StartTransferRequest plan = ValidPlan(uuid, /*dtype_tags=*/{"bf16", "bf16"},
+                                        /*transferred_pools=*/{0, 1});
+  plan.mutable_pool_groups(0)->add_pool_source_ranks(0);
+  plan.mutable_pool_groups(0)->add_pool_source_ranks(1);
+  AddEntry(plan, 1, /*dst_block_id=*/0, /*dst_offset=*/0, /*size=*/16);
+  return plan;
+}
+
+TEST(ReshardReceiveSessionTest, ClaimedPoolsCoverOncePerSourceRank) {
+  kv_cache::KVCacheManagerBase base = MakeTestBase();
+  ASSERT_TRUE(base.RegisterPools({DensePool("fa"), DensePool("fa")}).ok());
+  StartTransferRequest plan = ClaimedPoolsPlan(/*uuid=*/1110);
+  EXPECT_TRUE(ReshardReceiveSessionTestPeer::ValidatePlan(
+                  base, plan, std::vector<int64_t>{0})
+                  .ok());
+
+  // Without the claim map the two ranks' entries land on the same pools
+  // twice (with the positional push count, one stream per rank).
+  plan.mutable_pool_groups(0)->clear_pool_source_ranks();
+  plan.mutable_pool_groups(0)->set_expected_pushes(2);
+  ExpectInvalid(ReshardReceiveSessionTestPeer::ValidatePlan(
+                    base, plan, std::vector<int64_t>{0}),
+                "overlap");
+}
+
+TEST(ReshardReceiveSessionTest, ClaimedPoolsRejectWhatTheirSourcesMiss) {
+  kv_cache::KVCacheManagerBase base = MakeTestBase();
+  ASSERT_TRUE(base.RegisterPools({DensePool("fa"), DensePool("fa")}).ok());
+
+  StartTransferRequest plan = ClaimedPoolsPlan(/*uuid=*/1111);
+  AddEntry(plan, 2, /*dst_block_id=*/0, /*dst_offset=*/0, /*size=*/16);
+  ExpectInvalid(ReshardReceiveSessionTestPeer::ValidatePlan(
+                    base, plan, std::vector<int64_t>{0}),
+                "source rank 2");
+
+  plan = ClaimedPoolsPlan(/*uuid=*/1112);
+  plan.mutable_shard_push_schedules()->at(1).mutable_entries(0)->set_size_bytes(
+      8);
+  ExpectInvalid(ReshardReceiveSessionTestPeer::ValidatePlan(
+                    base, plan, std::vector<int64_t>{0}),
+                "from source rank 1");
+
+  plan = ClaimedPoolsPlan(/*uuid=*/1113);
+  plan.mutable_shard_push_schedules()->erase(1);
+  ExpectInvalid(ReshardReceiveSessionTestPeer::ValidatePlan(
+                    base, plan, std::vector<int64_t>{0}),
+                "from source rank 1");
+
+  plan = ClaimedPoolsPlan(/*uuid=*/1114);
+  plan.mutable_pool_groups(0)->set_expected_pushes(2);
+  ExpectInvalid(ReshardReceiveSessionTestPeer::ValidatePlan(
+                    base, plan, std::vector<int64_t>{0}),
+                "do not match the received schedules");
+
+  plan = ClaimedPoolsPlan(/*uuid=*/1115);
+  plan.mutable_pool_groups(0)->add_pool_source_ranks(1);
+  ExpectInvalid(ReshardReceiveSessionTestPeer::ValidatePlan(
+                    base, plan, std::vector<int64_t>{0}),
+                "pool_source_ranks has 3 entries for 2 pools");
+}
+
 }  // namespace
 }  // namespace tpu_raiden

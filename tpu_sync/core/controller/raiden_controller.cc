@@ -53,6 +53,7 @@
 #include "tpu_sync/common/trace.h"
 #include "tpu_sync/core/buffer.h"
 #include "tpu_sync/core/controller/controller_server.h"
+#include "tpu_sync/core/controller/grpc_limits.h"
 #include "tpu_sync/core/controller/worker_registry.h"
 #include "tpu_sync/core/controller/worker_service_client.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
@@ -540,6 +541,12 @@ RaidenController::BuildTransferBuffersRequest(
   return request;
 }
 
+void RaidenController::SetD2hWriterNodeIds(absl::Span<const int64_t> node_ids) {
+  absl::MutexLock lock(mutex_);
+  d2h_writer_node_ids_ =
+      absl::flat_hash_set<int64_t>(node_ids.begin(), node_ids.end());
+}
+
 tsl::Future<> RaidenController::TransferBuffers(
     absl::string_view worker_id, absl::Span<const Buffer> src_buffers,
     absl::Span<const Buffer> dst_buffers,
@@ -609,6 +616,21 @@ tsl::Future<> RaidenController::TransferBuffers(
     }
   }
   bool is_remote = is_src_remote || is_dst_remote;
+
+  // A local save (every source in HBM, every destination in host DRAM) goes
+  // only to the configured writers when there are any.
+  absl::flat_hash_set<int64_t> d2h_writers;
+  if (!is_remote) {
+    bool is_d2h = true;
+    for (size_t i = 0; i < src_buffers.size() && is_d2h; ++i) {
+      is_d2h = src_buffers[i].memory_type() == ::tpu_sync::rpc::MEMORY_TYPE_HBM &&
+               dst_buffers[i].memory_type() == ::tpu_sync::rpc::MEMORY_TYPE_DRAM;
+    }
+    if (is_d2h) {
+      absl::MutexLock lock(mutex_);
+      d2h_writers = d2h_writer_node_ids_;
+    }
+  }
 
   std::optional<std::vector<int>> auto_allocated_staging_ids;
   std::vector<Buffer> local_staging_buffers;
@@ -702,6 +724,9 @@ tsl::Future<> RaidenController::TransferBuffers(
 
   for (size_t w = 0; w < workers.size(); ++w) {
     if (!workers[w].worker_service_client) continue;
+    if (!d2h_writers.empty() && !d2h_writers.contains(workers[w].node_id)) {
+      continue;
+    }
 
     std::vector<Buffer> worker_src;
     std::vector<Buffer> worker_dst;
@@ -970,8 +995,8 @@ tsl::Future<> RaidenController::ReadRemote(
     if (it != stubs_.end()) stub = it->second;
   }
   if (stub == nullptr) {
-    auto channel = grpc::CreateChannel(controller_address,
-                                       grpc::InsecureChannelCredentials());
+    auto channel =
+        ::tpu_raiden::controller::CreateControllerChannel(controller_address);
     stub = ::tpu_sync::proto::RaidenControllerService::NewStub(channel);
     {
       absl::MutexLock lock(mutex_);

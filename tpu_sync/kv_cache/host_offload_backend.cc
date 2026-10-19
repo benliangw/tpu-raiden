@@ -539,6 +539,17 @@ void HostOffloadBackend::Release(absl::Span<const std::string> block_hashes) {
   }
 }
 
+size_t HostOffloadBackend::Demote(absl::Span<const std::string> block_hashes) {
+  absl::MutexLock lock(mutex_);
+  size_t demoted = 0;
+  for (const std::string& hash : block_hashes) {
+    if (lru_cache_.Demote(hash)) {
+      ++demoted;
+    }
+  }
+  return demoted;
+}
+
 int HostOffloadBackend::GetPinCount(const std::string& hash) const {
   absl::MutexLock lock(mutex_);
   return lru_cache_.GetPinCount(hash);

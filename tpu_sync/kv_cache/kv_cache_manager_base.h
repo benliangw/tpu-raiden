@@ -617,10 +617,14 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // Leases staging slots on `storage_idx` for `block_ids` under `uuid`
   // (device block ids; ids already leased by this uuid are no-ops). Waits up
   // to `timeout` for slots held by other uuids, then fails ResourceExhausted.
-  // No-op for storages that are not bounded.
+  // No-op for storages that are not bounded. With `contiguous`, each run of
+  // consecutive block ids takes a run of consecutive free slots where the
+  // arena has one, so the run's pages are adjacent on both sides of a copy;
+  // otherwise slots come off the free list in LIFO order.
   absl::Status AcquirePoolStagingLease(uint64_t uuid, size_t storage_idx,
                                        absl::Span<const int64_t> block_ids,
-                                       absl::Duration timeout);
+                                       absl::Duration timeout,
+                                       bool contiguous = false);
   // Releases every storage's lease held by `uuid` (no-op if none).
   void ReleasePoolStagingLeases(uint64_t uuid);
   // True when storage_idx's host mirror is a bounded staging arena.
@@ -669,6 +673,20 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
       size_t pool_idx, absl::Span<const int64_t> block_ids,
       std::optional<size_t> shard_idx = std::nullopt,
       std::optional<uint64_t> uuid = std::nullopt);
+
+  // One pool's blocks for D2hPoolBlocksBatched.
+  struct PoolBlockList {
+    size_t pool_idx = 0;
+    std::vector<int64_t> block_ids;
+  };
+  // D2H of several pools' blocks as one submission: the copies of every pool
+  // that lives on one storage go out as one copy list per shard, and the
+  // result is a single future for the whole set. With `merge_adjacent`,
+  // copies adjacent on both the device and the host side join into one copy.
+  // `num_copies` (optional) receives the number of copies issued per shard.
+  absl::StatusOr<raiden::PjRtCopyFuture> D2hPoolBlocksBatched(
+      absl::Span<const PoolBlockList> pools, std::optional<uint64_t> uuid,
+      bool merge_adjacent, int64_t* num_copies = nullptr);
 
   // Inverse of D2hPoolBlocks: host mirror -> device storage.
   absl::StatusOr<raiden::PjRtCopyFuture> H2dPoolBlocks(
@@ -936,6 +954,18 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // the uniform layer-0 slice by the constructors, which can under-cover
   // heterogeneous storages.
   absl::Status EnsureHostMirrorCovers(size_t storage_idx, int64_t needed_bytes);
+
+  // Device and host byte ranges of a pool-block copy: the pool's live
+  // extents at storage offsets on the device; on the host the same offsets on
+  // a full mirror, or the leased slot of each block on a bounded storage.
+  struct HostDeviceExtent {
+    int64_t device_offset = 0;
+    int64_t host_offset = 0;
+    int64_t size = 0;
+  };
+  absl::StatusOr<std::vector<HostDeviceExtent>> PoolHostDeviceExtents(
+      const PoolSpec& pool, absl::Span<const int64_t> block_ids,
+      std::optional<uint64_t> uuid) const;
 
   // Shared implementation of D2hPoolBlocks/H2dPoolBlocks.
   absl::StatusOr<raiden::PjRtCopyFuture> CopyPoolBlocks(

@@ -87,6 +87,8 @@ class HostOffloadBackend : public KVCacheStoreBackend {
 
   void Release(absl::Span<const std::string> block_hashes) override;
 
+  size_t Demote(absl::Span<const std::string> block_hashes) override;
+
   int GetPinCount(const std::string& hash) const override;
 
   size_t GetCapacity() const override;

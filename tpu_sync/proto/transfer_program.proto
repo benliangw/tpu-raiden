@@ -118,6 +118,8 @@ message FanInGroup {
   int32 expected_pushes = 3;
   repeated int64 dst_expected_extent_bytes = 4;
   int32 order_rank = 5;
+  // tpu_sync.rpc.PoolGroupProto.pool_source_ranks.
+  repeated int32 pool_source_ranks = 6;
 }
 
 // Per-group expected pushes + extent coverage (pool-reshard path).

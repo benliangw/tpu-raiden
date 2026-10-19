@@ -315,6 +315,18 @@ class KVCacheStore {
   // check is performed here.
   void Release(const std::vector<std::string>& block_hashes);
 
+  // Queues the given entries for eviction ahead of every undemoted entry,
+  // oldest demoted first. A demoted entry still answers Lookup() until it is
+  // evicted, and any later use returns it to the regular LRU order. Pinned
+  // and absent entries are skipped. Returns how many entries were queued.
+  size_t Demote(const std::vector<std::string>& block_hashes);
+
+  // Restricts local saves (device to host) to the workers with these node
+  // ids; loads still go to every worker. For a pool whose host blocks the
+  // workers of a group share, one writer per group fills the shared bytes.
+  // Empty (the default) sends saves to every worker.
+  void SetD2hWriterNodeIds(const std::vector<int64_t>& node_ids);
+
   // Saves blocks asynchronously; results come back through PollSaveStatus().
   // Without `dst_raiden_id`: local save, device HBM to host DRAM (blocks must
   // be HBM-resident; one already on host is refused). With it: remote save,

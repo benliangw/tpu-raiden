@@ -342,6 +342,27 @@ class KVCacheStore:
     """
     self._impl.release(block_hashes)
 
+  def demote(self, block_hashes: list[bytes]) -> int:
+    """Queues entries for eviction ahead of all others, oldest demoted first.
+
+    A demoted entry still answers lookup() until it is evicted, and any later
+    use returns it to the regular LRU order. Pinned and absent entries are
+    skipped.
+
+    Returns:
+      How many entries were queued.
+    """
+    return self._impl.demote(block_hashes)
+
+  def set_d2h_writer_node_ids(self, node_ids: list[int]) -> None:
+    """Sends local saves (HBM to host) only to the workers with these node ids.
+
+    Loads still go to every worker. For a pool whose host blocks the workers
+    of a group share, one writer per group fills the shared bytes. An empty
+    list sends saves to every worker again.
+    """
+    self._impl.set_d2h_writer_node_ids(node_ids)
+
   def save(
       self,
       block_hashes: list[bytes],

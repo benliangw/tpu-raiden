@@ -18,9 +18,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -358,6 +360,88 @@ class ReshardStackTest : public ::testing::Test {
     return HandleController(req.SerializeAsString());
   }
 
+  // One rank's request-global (v1) declaration of plain spans over several
+  // source blocks, each routed to one destination unit: the head-replica
+  // shape, where source replica r declares every page for destination
+  // replica r.
+  struct RoutedGlobalSpan {
+    int64_t src_ordinal;
+    int64_t src_offset;
+    int64_t dst_global_offset;
+    int64_t size;
+    int32_t dst_unit_ordinal;
+  };
+  tpu_sync::rpc::ControllerResponse RegisterRoutedGlobalSpans(
+      int rank, const std::string& req_id, int64_t uuid,
+      const std::vector<int64_t>& src_blocks,
+      const std::vector<RoutedGlobalSpan>& spans) {
+    tpu_sync::rpc::ControllerRequest req;
+    req.set_command(
+        tpu_sync::rpc::ControllerRequest::COMMAND_REGISTER_REQUEST_BLOCKS);
+    auto* block_req = req.mutable_register_request_blocks_request();
+    block_req->set_req_id(req_id);
+    block_req->set_uuid(uuid);
+    *block_req->mutable_unit() = RaidenIdToProto(Unit(rank));
+    for (int64_t block : src_blocks) block_req->add_block_ids(block);
+    auto* entry = block_req->add_pool_spans();
+    entry->set_tag("fa");
+    for (int64_t block : src_blocks) entry->add_block_ids(block);
+    int64_t declared = 0;
+    for (const RoutedGlobalSpan& span : spans) {
+      auto* out = entry->add_spans();
+      out->set_src_block_ordinal(span.src_ordinal);
+      out->set_src_offset_bytes(span.src_offset);
+      out->set_dst_block_index(0);
+      out->set_dst_offset_bytes(span.dst_global_offset);
+      out->set_size_bytes(span.size);
+      out->set_count(1);
+      if (span.dst_unit_ordinal != -1) {
+        out->set_dst_unit_ordinal(span.dst_unit_ordinal);
+      }
+      declared += span.size;
+    }
+    entry->set_declared_bytes(declared);
+    entry->set_dst_space_version(1);
+    return HandleController(req.SerializeAsString());
+  }
+
+  // Two source replicas of one KV head (live 1024) feeding two destination
+  // replicas of it (live 1024): replica r declares `pages` whole pages
+  // (the last one `tail_bytes` long) from source blocks 10r+p, each routed
+  // to destination replica r.
+  void RegisterReplicaPair(const std::string& req_id, int64_t uuid,
+                           int pages, int64_t tail_bytes = 1024) {
+    RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                     /*num_blocks=*/64, /*num_dst=*/2);
+    for (int rank = 0; rank < 2; ++rank) {
+      std::vector<int64_t> src_blocks;
+      std::vector<RoutedGlobalSpan> spans;
+      for (int page = 0; page < pages; ++page) {
+        src_blocks.push_back(10 * (rank + 1) + page);
+        spans.push_back({page, 0, 1024 * page,
+                         page == pages - 1 ? tail_bytes : 1024, rank});
+      }
+      ASSERT_TRUE(
+          RegisterRoutedGlobalSpans(rank, req_id, uuid, src_blocks, spans)
+              .success());
+    }
+  }
+
+  // The arm sent to destination replica `idx` (control 10.0.0.2:<9600+idx>)
+  // among the first `num_dst` transport calls.
+  tpu_sync::rpc::StartTransferRequest ArmFor(int idx, int num_dst) {
+    for (int i = 0; i < num_dst; ++i) {
+      if (transport_.calls_[i].first != absl::StrCat("10.0.0.2:", 9600 + idx)) {
+        continue;
+      }
+      tpu_sync::rpc::ControlRequest arm;
+      EXPECT_TRUE(arm.ParseFromString(transport_.calls_[i].second));
+      return arm.start_transfer_request();
+    }
+    ADD_FAILURE() << "no arm for destination " << idx;
+    return tpu_sync::rpc::StartTransferRequest();
+  }
+
   // Head-split declarations for RegisterShardedPair(): a source page holds
   // four tokens of two 128-byte heads; destination unit d takes head d of
   // every token as one strided span per page.
@@ -529,7 +613,7 @@ class ReshardStackTest : public ::testing::Test {
   tpu_sync::rpc::ControllerResponse Coordinate(
       const std::string& req_id, int64_t uuid, int num_src,
       std::vector<int64_t> dst_blocks, std::vector<int64_t> dst_skip = {},
-      int num_dst = 1) {
+      int num_dst = 1, int dst_replica_group_size = 1) {
     tpu_sync::rpc::ControllerRequest req;
     req.set_command(
         tpu_sync::rpc::ControllerRequest::COMMAND_COORDINATE_TRANSFER);
@@ -552,6 +636,9 @@ class ReshardStackTest : public ::testing::Test {
     for (int64_t skip : dst_skip) {
       coord->add_dst_skip_bytes(skip);
     }
+    if (dst_replica_group_size > 1) {
+      coord->set_dst_replica_group_size(dst_replica_group_size);
+    }
     return HandleController(req.SerializeAsString());
   }
 
@@ -559,6 +646,473 @@ class ReshardStackTest : public ::testing::Test {
   double now_ = 1000.0;
   std::unique_ptr<ReshardService> service_;
 };
+
+// Pipeline-parallel producer under the unified tags: 8 TP1 stages each
+// register their own layers' pools of `fa`, `gdn.conv.g0` and `gdn.ssm.g0`
+// with dst_pool_ordinal, and 8 head-sharded destinations (TP8, two KV heads,
+// four replicas per head) register the full model's pools. Qwen3.5-397B's
+// layer map: full attention at layers 3, 7, ..., 59 (FA ordinals 0..14), the
+// MTP draft layer after them (ordinal 15), gated delta net elsewhere (GDN
+// ordinals 0..44 in layer order, shared by conv and ssm). Byte sizes are
+// scaled: a source page holds both heads' K/V pairs of 5 kernel pages
+// (kPair bytes each), a destination page one head's.
+class PoolOrdinalTest : public ReshardStackTest {
+ protected:
+  static constexpr int kStages = 8;
+  static constexpr int kDst = 8;
+  static constexpr int64_t kPair = 64;
+  static constexpr int64_t kKernelPages = 5;
+  static constexpr int64_t kDstFaLive = kKernelPages * kPair;
+  static constexpr int64_t kSrcFaLive = 2 * kDstFaLive;
+  static constexpr int64_t kConvLive = 32;
+  static constexpr int64_t kSsmLive = 64;
+  static constexpr int64_t kBlocks = 512;
+  static constexpr int kDstFaPools = 16;
+  static constexpr int kDstGdnPools = 45;
+
+  struct StageOrdinals {
+    std::vector<int32_t> fa;
+    std::vector<int32_t> gdn;
+  };
+
+  // The FA and GDN ordinals each stage of `partition` (layers per stage)
+  // holds; the last stage also holds the MTP draft layer.
+  static std::vector<StageOrdinals> Ordinals(const std::vector<int>& partition) {
+    std::vector<StageOrdinals> out;
+    int layer = 0;
+    for (size_t stage = 0; stage < partition.size(); ++stage) {
+      StageOrdinals ordinals;
+      for (int i = 0; i < partition[stage]; ++i, ++layer) {
+        if (layer % 4 == 3) {
+          ordinals.fa.push_back(layer / 4);
+        } else {
+          ordinals.gdn.push_back(layer - (layer + 1) / 4);
+        }
+      }
+      if (stage + 1 == partition.size()) ordinals.fa.push_back(15);
+      out.push_back(std::move(ordinals));
+    }
+    return out;
+  }
+
+  static tpu_sync::rpc::PoolSpecProto OrdinalPool(const std::string& tag,
+                                                  int64_t live,
+                                                  int32_t ordinal) {
+    tpu_sync::rpc::PoolSpecProto pool = MakePool(tag, live, live, kBlocks);
+    if (ordinal >= 0) pool.set_dst_pool_ordinal(ordinal);
+    return pool;
+  }
+
+  // Registers the stages of `stages` (ordinals per stage; an ordinal of -1
+  // registers that pool without one) and the 8 destinations.
+  void RegisterOrdinalUnits(const std::vector<StageOrdinals>& stages) {
+    for (size_t stage = 0; stage < stages.size(); ++stage) {
+      tpu_sync::rpc::ControlRequest req;
+      req.set_command(
+          tpu_sync::rpc::ControlRequest::COMMAND_REGISTER_WORK_UNIT);
+      auto* reg = req.mutable_register_work_unit_request();
+      *reg->mutable_unit() = RaidenIdToProto(Unit(stage));
+      reg->add_shards(absl::StrCat("10.0.0.1:", 9000 + stage));
+      reg->set_control_plane_rpc_address(
+          absl::StrCat("10.0.0.1:", 9100 + 2 * stage));
+      for (int32_t ordinal : stages[stage].fa) {
+        *reg->add_pools() = OrdinalPool("fa", kSrcFaLive, ordinal);
+      }
+      for (int32_t ordinal : stages[stage].gdn) {
+        *reg->add_pools() =
+            OrdinalPool("gdn.conv.g0", kDst * kConvLive, ordinal);
+        *reg->add_pools() = OrdinalPool("gdn.ssm.g0", kDst * kSsmLive, ordinal);
+      }
+      reg->set_layout_fingerprint("fp1");
+      reg->set_page_tokens(640);
+      reg->set_transfer_parallelism(kStages);
+      reg->set_transfer_rank(stage);
+      tpu_sync::rpc::ControlResponse resp = Handle(req.SerializeAsString());
+      ASSERT_TRUE(resp.success()) << resp.message();
+    }
+    for (int idx = 0; idx < kDst; ++idx) {
+      tpu_sync::rpc::ControlRequest req;
+      req.set_command(
+          tpu_sync::rpc::ControlRequest::COMMAND_REGISTER_WORK_UNIT);
+      auto* reg = req.mutable_register_work_unit_request();
+      *reg->mutable_unit() = RaidenIdToProto(DstUnit(idx));
+      reg->add_shards(absl::StrCat("10.0.0.2:", 9400 + idx));
+      reg->set_control_plane_rpc_address(absl::StrCat("10.0.0.2:", 9600 + idx));
+      for (int i = 0; i < kDstFaPools; ++i) {
+        *reg->add_pools() = OrdinalPool("fa", kDstFaLive, -1);
+      }
+      for (int i = 0; i < kDstGdnPools; ++i) {
+        *reg->add_pools() = OrdinalPool("gdn.conv.g0", kConvLive, -1);
+      }
+      for (int i = 0; i < kDstGdnPools; ++i) {
+        *reg->add_pools() = OrdinalPool("gdn.ssm.g0", kSsmLive, -1);
+      }
+      reg->set_layout_fingerprint("fp1");
+      reg->set_page_tokens(640);
+      reg->set_transfer_parallelism(kStages);
+      reg->set_transfer_rank(0);
+      tpu_sync::rpc::ControlResponse resp = Handle(req.SerializeAsString());
+      ASSERT_TRUE(resp.success()) << resp.message();
+    }
+  }
+
+  // Every stage declares `pages` request pages under `fa` (request-global,
+  // 5 kernel-page spans per page per destination, destination d taking head
+  // d / 4) and one state block per state tag (page-indexed, destination d
+  // taking shard d), the same span sets for all of its pools of a tag.
+  // `split_stage` reads each page from two source blocks (kernel pages 0-2
+  // and 3-4).
+  void RegisterOrdinalSpans(const std::string& req_id, int64_t uuid,
+                            int stages, int pages, int split_stage = -1) {
+    for (int stage = 0; stage < stages; ++stage) {
+      tpu_sync::rpc::ControllerRequest req;
+      req.set_command(
+          tpu_sync::rpc::ControllerRequest::COMMAND_REGISTER_REQUEST_BLOCKS);
+      auto* block_req = req.mutable_register_request_blocks_request();
+      block_req->set_req_id(req_id);
+      block_req->set_uuid(uuid);
+      *block_req->mutable_unit() = RaidenIdToProto(Unit(stage));
+      const bool split = stage == split_stage;
+      const int src_blocks = split ? 2 * pages : pages;
+      for (int block = 0; block < src_blocks; ++block) {
+        block_req->add_block_ids(100 + block);
+      }
+      block_req->add_block_ids(400);
+      block_req->add_block_ids(401);
+      auto* fa = block_req->add_pool_spans();
+      fa->set_tag("fa");
+      for (int block = 0; block < src_blocks; ++block) {
+        fa->add_block_ids(100 + block);
+      }
+      for (int page = 0; page < pages; ++page) {
+        for (int kernel = 0; kernel < kKernelPages; ++kernel) {
+          const int half = split && kernel >= 3 ? 1 : 0;
+          for (int dst = 0; dst < kDst; ++dst) {
+            auto* span = fa->add_spans();
+            span->set_src_block_ordinal(split ? 2 * page + half : page);
+            span->set_src_offset_bytes((kernel - 3 * half) * 2 * kPair +
+                                       (dst / 4) * kPair);
+            span->set_dst_block_index(0);
+            span->set_dst_offset_bytes(page * kDstFaLive + kernel * kPair);
+            span->set_size_bytes(kPair);
+            span->set_count(1);
+            span->set_dst_unit_ordinal(dst);
+          }
+        }
+      }
+      fa->set_declared_bytes(pages * kKernelPages * kDst * kPair);
+      fa->set_dst_space_version(1);
+      for (const auto& [tag, block, live] :
+           {std::make_tuple(std::string("gdn.conv.g0"), 400, kConvLive),
+            std::make_tuple(std::string("gdn.ssm.g0"), 401, kSsmLive)}) {
+        auto* state = block_req->add_pool_spans();
+        state->set_tag(tag);
+        state->add_block_ids(block);
+        for (int dst = 0; dst < kDst; ++dst) {
+          auto* span = state->add_spans();
+          span->set_src_block_ordinal(0);
+          span->set_src_offset_bytes(dst * live);
+          span->set_dst_block_index(0);
+          span->set_dst_offset_bytes(0);
+          span->set_size_bytes(live);
+          span->set_count(1);
+          span->set_dst_unit_ordinal(dst);
+        }
+        state->set_declared_bytes(kDst * live);
+        state->set_dst_space_version(0);
+      }
+      tpu_sync::rpc::ControllerResponse resp =
+          HandleController(req.SerializeAsString());
+      ASSERT_TRUE(resp.success()) << resp.message();
+    }
+  }
+
+  // Coordinates one pull of `fa_blocks` destination pages (after a clip of
+  // `skip_pages` pages) plus one block per state tag.
+  tpu_sync::rpc::ControllerResponse CoordinateUnified(
+      const std::string& req_id, int64_t uuid, int stages, int fa_blocks,
+      int skip_pages = 0, int replica_group_size = 1) {
+    tpu_sync::rpc::ControllerRequest req;
+    req.set_command(
+        tpu_sync::rpc::ControllerRequest::COMMAND_COORDINATE_TRANSFER);
+    auto* coord = req.mutable_coordinate_transfer_request();
+    for (int stage = 0; stage < stages; ++stage) {
+      *coord->add_src_units() = RaidenIdToProto(Unit(stage));
+    }
+    for (int idx = 0; idx < kDst; ++idx) {
+      *coord->add_dst_units() = RaidenIdToProto(DstUnit(idx));
+    }
+    coord->set_uuid(uuid);
+    coord->set_is_sender(true);
+    coord->set_dst_mem_type(tpu_sync::rpc::MEMORY_TYPE_HBM);
+    coord->set_use_block_chunks(true);
+    coord->set_req_id(req_id);
+    for (int i = 0; i < fa_blocks; ++i) coord->add_dst_device_block_ids(10 + i);
+    coord->add_dst_device_block_ids(300);
+    coord->add_dst_device_block_ids(301);
+    for (const char* tag : {"fa", "gdn.conv.g0", "gdn.ssm.g0"}) {
+      coord->add_transfer_pool_tags(tag);
+    }
+    coord->add_dst_block_counts(fa_blocks);
+    coord->add_dst_block_counts(1);
+    coord->add_dst_block_counts(1);
+    if (skip_pages > 0) {
+      coord->add_dst_skip_bytes(skip_pages * kDstFaLive);
+      coord->add_dst_skip_bytes(0);
+      coord->add_dst_skip_bytes(0);
+    }
+    if (replica_group_size > 1) {
+      coord->set_dst_replica_group_size(replica_group_size);
+    }
+    return HandleController(req.SerializeAsString());
+  }
+
+  // The request sent to `endpoint` among the transport's calls.
+  tpu_sync::rpc::StartTransferRequest RequestTo(const std::string& endpoint) {
+    for (const auto& [addr, payload] : transport_.calls_) {
+      if (addr != endpoint) continue;
+      tpu_sync::rpc::ControlRequest control;
+      EXPECT_TRUE(control.ParseFromString(payload));
+      return control.start_transfer_request();
+    }
+    ADD_FAILURE() << "no request to " << endpoint;
+    return tpu_sync::rpc::StartTransferRequest();
+  }
+
+  // Checks every arm and every sender of a pull of `pages` pages over the
+  // stages `stages`, `own_pages(d)` pages landing on destination d.
+  void ExpectUnifiedPlan(const std::vector<StageOrdinals>& stages, int pages,
+                         const std::function<int(int)>& own_pages,
+                         int fa_entries_per_page_per_stage) {
+    ASSERT_EQ(transport_.calls_.size(), static_cast<size_t>(kDst) + kStages);
+    std::vector<int32_t> fa_ranks(kDstFaPools, -1);
+    std::vector<int32_t> gdn_ranks(kDstGdnPools, -1);
+    for (size_t stage = 0; stage < stages.size(); ++stage) {
+      for (int32_t o : stages[stage].fa) fa_ranks[o] = stage;
+      for (int32_t o : stages[stage].gdn) gdn_ranks[o] = stage;
+    }
+    for (int idx = 0; idx < kDst; ++idx) {
+      SCOPED_TRACE(absl::StrCat("destination ", idx));
+      const tpu_sync::rpc::StartTransferRequest arm =
+          RequestTo(absl::StrCat("10.0.0.2:", 9600 + idx));
+      EXPECT_FALSE(arm.is_sender());
+      // One FA group of the pull's pages plus one block per state tag.
+      EXPECT_EQ(arm.expected_block_count(), own_pages(idx) + 2);
+      ASSERT_EQ(arm.pool_groups_size(), 3);
+      const auto& fa = arm.pool_groups(0);
+      ASSERT_EQ(fa.pool_indices_size(), kDstFaPools);
+      ASSERT_EQ(fa.pool_source_ranks_size(), kDstFaPools);
+      for (int k = 0; k < kDstFaPools; ++k) {
+        EXPECT_EQ(fa.pool_indices(k), k);
+        EXPECT_EQ(fa.pool_source_ranks(k), fa_ranks[k]) << "fa ordinal " << k;
+      }
+      EXPECT_EQ(fa.dst_device_block_ids_size(), own_pages(idx));
+      // Each pool hears from its one stage: min(parallelism 8, pages).
+      EXPECT_EQ(fa.expected_pushes(), std::min(8, own_pages(idx)));
+      for (int g = 1; g < 3; ++g) {
+        const auto& state = arm.pool_groups(g);
+        ASSERT_EQ(state.pool_indices_size(), kDstGdnPools);
+        ASSERT_EQ(state.pool_source_ranks_size(), kDstGdnPools);
+        for (int k = 0; k < kDstGdnPools; ++k) {
+          EXPECT_EQ(state.pool_indices(k),
+                    kDstFaPools + (g - 1) * kDstGdnPools + k);
+          EXPECT_EQ(state.pool_source_ranks(k), gdn_ranks[k])
+              << "gdn ordinal " << k;
+        }
+        EXPECT_EQ(state.expected_pushes(), 1);
+      }
+      // Every stage's schedule: its pages for this destination, 5 entries
+      // each, plus one entry per state tag.
+      ASSERT_EQ(arm.shard_push_schedules_size(), kStages);
+      for (const auto& [rank, schedule] : arm.shard_push_schedules()) {
+        EXPECT_EQ(schedule.entries_size(),
+                  own_pages(idx) * kKernelPages + 2)
+            << "rank " << rank;
+      }
+    }
+    for (size_t stage = 0; stage < stages.size(); ++stage) {
+      SCOPED_TRACE(absl::StrCat("stage ", stage));
+      const tpu_sync::rpc::StartTransferRequest send =
+          RequestTo(absl::StrCat("10.0.0.1:", 9100 + 2 * stage));
+      EXPECT_TRUE(send.is_sender());
+      const auto& ordinals = stages[stage];
+      const int local_pools =
+          static_cast<int>(ordinals.fa.size() + 2 * ordinals.gdn.size());
+      ASSERT_EQ(send.transfer_pool_indices_size(), local_pools);
+      ASSERT_EQ(send.pool_groups_size(), 3);
+      EXPECT_EQ(send.pool_groups(0).pool_indices_size(),
+                static_cast<int>(ordinals.fa.size()));
+      EXPECT_EQ(send.pool_groups(1).pool_indices_size(),
+                static_cast<int>(ordinals.gdn.size()));
+      EXPECT_EQ(send.pool_groups(0).pool_source_ranks_size(), 0);
+      // Local pool -> the destination pool its ordinal names.
+      ASSERT_EQ(send.wire_pool_indices_size(), local_pools);
+      for (size_t j = 0; j < ordinals.fa.size(); ++j) {
+        EXPECT_EQ(send.wire_pool_indices().at(static_cast<int32_t>(j)),
+                  ordinals.fa[j]);
+      }
+      for (size_t j = 0; j < ordinals.gdn.size(); ++j) {
+        const int32_t conv = static_cast<int32_t>(ordinals.fa.size() + 2 * j);
+        EXPECT_EQ(send.wire_pool_indices().at(conv),
+                  kDstFaPools + ordinals.gdn[j]);
+        EXPECT_EQ(send.wire_pool_indices().at(conv + 1),
+                  kDstFaPools + kDstGdnPools + ordinals.gdn[j]);
+      }
+      ASSERT_EQ(send.shard_push_schedules_size(), 1);
+      EXPECT_EQ(send.shard_push_schedules().at(0).entries_size(),
+                pages * fa_entries_per_page_per_stage + 2 * kDst);
+    }
+  }
+};
+
+TEST_F(PoolOrdinalTest, UnifiedTagsPairEachStagesPoolsByOrdinal) {
+  // V3: partition 8,8,8,8,8,8,8,4; stage s holds fa [2s, 2s+1] (stage 7 fa
+  // [14, 15]) and the GDN layers of its 8 (stage 7: 4) layers.
+  const std::vector<StageOrdinals> stages =
+      Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  // V1: stage 0 is layers 0-7.
+  EXPECT_EQ(stages[0].fa, std::vector<int32_t>({0, 1}));
+  EXPECT_EQ(stages[0].gdn, std::vector<int32_t>({0, 1, 2, 3, 4, 5}));
+  EXPECT_EQ(stages[7].fa, std::vector<int32_t>({14, 15}));
+  EXPECT_EQ(stages[7].gdn, std::vector<int32_t>({42, 43, 44}));
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-uni", 90, kStages, /*pages=*/67);
+  tpu_sync::rpc::ControllerResponse resp =
+      CoordinateUnified("req-uni", 90, kStages, /*fa_blocks=*/67);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // 67 + 2 = 69 destination pages per pull; every stage sends each page to
+  // all 8 destinations, 5 kernel pages each.
+  ExpectUnifiedPlan(stages, 67, [](int) { return 67; },
+                    kKernelPages * kDst);
+}
+
+TEST_F(PoolOrdinalTest, ThreeFaLastStageClaimsTheDraftLayer) {
+  // V2: the default 60-layer partition 8,8,8,8,7,7,7,7; its last stage holds
+  // layers 53-59 plus the MTP draft: fa [13, 14, 15] and GDN layers 53, 54,
+  // 56, 57, 58 (ordinals 40-44).
+  const std::vector<StageOrdinals> stages =
+      Ordinals({8, 8, 8, 8, 7, 7, 7, 7});
+  EXPECT_EQ(stages[7].fa, std::vector<int32_t>({13, 14, 15}));
+  EXPECT_EQ(stages[7].gdn, std::vector<int32_t>({40, 41, 42, 43, 44}));
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-uni3", 91, kStages, /*pages=*/67);
+  tpu_sync::rpc::ControllerResponse resp =
+      CoordinateUnified("req-uni3", 91, kStages, /*fa_blocks=*/67);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  ExpectUnifiedPlan(stages, 67, [](int) { return 67; },
+                    kKernelPages * kDst);
+}
+
+TEST_F(PoolOrdinalTest, ClipAppliesPerStage) {
+  const std::vector<StageOrdinals> stages =
+      Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-unic", 92, kStages, /*pages=*/67);
+  // 37 locally cached pages: 30 land.
+  tpu_sync::rpc::ControllerResponse resp = CoordinateUnified(
+      "req-unic", 92, kStages, /*fa_blocks=*/30, /*skip_pages=*/37);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  ExpectUnifiedPlan(stages, 30, [](int) { return 30; },
+                    kKernelPages * kDst);
+}
+
+TEST_F(PoolOrdinalTest, HeadUniqueKeepsOnePagePerReplicaPerStage) {
+  const std::vector<StageOrdinals> stages =
+      Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-unih", 93, kStages, /*pages=*/67);
+  tpu_sync::rpc::ControllerResponse resp = CoordinateUnified(
+      "req-unih", 93, kStages, /*fa_blocks=*/67, /*skip_pages=*/0,
+      /*replica_group_size=*/4);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // Page p lands on replica p % 4 of each head group: 17, 17, 17, 16 pages;
+  // each stage sends a page to 2 destinations (one per head), 5 entries each.
+  ExpectUnifiedPlan(stages, 67, [](int idx) { return idx % 4 == 3 ? 16 : 17; },
+                    kKernelPages * 2);
+}
+
+TEST_F(PoolOrdinalTest, HeadUniqueClipAppliesPerStage) {
+  const std::vector<StageOrdinals> stages =
+      Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-unihc", 94, kStages, /*pages=*/67);
+  tpu_sync::rpc::ControllerResponse resp = CoordinateUnified(
+      "req-unihc", 94, kStages, /*fa_blocks=*/30, /*skip_pages=*/37,
+      /*replica_group_size=*/4);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // 30 pages after the clip: replicas 0 and 1 land 8, replicas 2 and 3 land 7.
+  ExpectUnifiedPlan(stages, 30, [](int idx) { return idx % 4 < 2 ? 8 : 7; },
+                    kKernelPages * 2);
+}
+
+TEST_F(PoolOrdinalTest, DuplicateOrdinalNamesBothStages) {
+  std::vector<StageOrdinals> stages = Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  stages[3].fa = {4, 5};
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-unid", 95, kStages, /*pages=*/4);
+  tpu_sync::rpc::ControllerResponse resp =
+      CoordinateUnified("req-unid", 95, kStages, /*fa_blocks=*/4);
+  ASSERT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(), HasSubstr("Destination pool ordinal 4 of tag "
+                                        "'fa' is claimed by both"));
+  EXPECT_THAT(resp.message(), HasSubstr(PythonRepr(Unit(2))));
+  EXPECT_THAT(resp.message(), HasSubstr(PythonRepr(Unit(3))));
+  EXPECT_TRUE(transport_.calls_.empty());
+}
+
+TEST_F(PoolOrdinalTest, UnclaimedPoolIsNamed) {
+  std::vector<StageOrdinals> stages = Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  stages[7].fa = {14};
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-uniu", 96, kStages, /*pages=*/4);
+  tpu_sync::rpc::ControllerResponse resp =
+      CoordinateUnified("req-uniu", 96, kStages, /*fa_blocks=*/4);
+  ASSERT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(),
+              HasSubstr("Destination pool 15 (ordinal 15) of tag 'fa' is "
+                        "claimed by no source unit"));
+  EXPECT_TRUE(transport_.calls_.empty());
+}
+
+TEST_F(PoolOrdinalTest, ClaimingStagesMustAgreeOnStreamCount) {
+  const std::vector<StageOrdinals> stages =
+      Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  RegisterOrdinalUnits(stages);
+  // 4 pages: stage 3 pairs 8 source blocks with each destination, the
+  // others 4, so their pools would expect different push counts.
+  RegisterOrdinalSpans("req-unis", 99, kStages, /*pages=*/4, /*split_stage=*/3);
+  tpu_sync::rpc::ControllerResponse resp =
+      CoordinateUnified("req-unis", 99, kStages, /*fa_blocks=*/4);
+  ASSERT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(), HasSubstr("in different stream counts: "));
+  EXPECT_THAT(resp.message(), HasSubstr(absl::StrCat(PythonRepr(Unit(0)), " 4, ",
+                                                     PythonRepr(Unit(3)), " 8")));
+  EXPECT_TRUE(transport_.calls_.empty());
+}
+
+TEST_F(PoolOrdinalTest, MixedOrdinalAndPositionalPairingFails) {
+  std::vector<StageOrdinals> stages = Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  // Stage 1 registers its FA pools without ordinals.
+  stages[1].fa = {-1, -1};
+  RegisterOrdinalUnits(stages);
+  RegisterOrdinalSpans("req-unim", 97, kStages, /*pages=*/4);
+  tpu_sync::rpc::ControllerResponse resp =
+      CoordinateUnified("req-unim", 97, kStages, /*fa_blocks=*/4);
+  ASSERT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(), HasSubstr("both by dst_pool_ordinal and by "
+                                        "position"));
+  EXPECT_TRUE(transport_.calls_.empty());
+
+  // Within one unit, some pools with ordinals and some without.
+  std::vector<StageOrdinals> half = Ordinals({8, 8, 8, 8, 8, 8, 8, 4});
+  half[1].fa = {2, -1};
+  RegisterOrdinalUnits(half);
+  RegisterOrdinalSpans("req-unim2", 98, kStages, /*pages=*/4);
+  resp = CoordinateUnified("req-unim2", 98, kStages, /*fa_blocks=*/4);
+  ASSERT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(),
+              HasSubstr("mix dst_pool_ordinal and positional pairing"));
+}
 
 TEST(ReshardControlPipeTest, TcpBackendRoundTrip) {
   ReshardService::Options options;
@@ -1531,6 +2085,214 @@ TEST_F(ReshardStackTest, TwoDestinationsShardedSpansRouteBytesPerReceiver) {
     ASSERT_EQ(start_req.pool_groups_size(), 1);
     EXPECT_EQ(start_req.pool_groups(0).expected_pushes(), 2);
   }
+}
+
+TEST_F(ReshardStackTest, HeadUniqueDealsPagesRoundRobinAcrossReplicas) {
+  RegisterReplicaPair("req-hu", 80, /*pages=*/4);
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hu", 80, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                 /*num_dst=*/2, /*dst_replica_group_size=*/2);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  ASSERT_EQ(transport_.calls_.size(), 4u);
+
+  // Replica 0 lands pages 0 and 2 from source replica 0, replica 1 pages 1
+  // and 3 from source replica 1; each receiver's group lists carry only its
+  // own pages and only its own source's schedule.
+  for (int idx = 0; idx < 2; ++idx) {
+    const tpu_sync::rpc::StartTransferRequest arm = ArmFor(idx, 2);
+    EXPECT_FALSE(arm.is_sender());
+    EXPECT_EQ(arm.expected_block_count(), 2);
+    ASSERT_EQ(arm.pool_groups_size(), 1);
+    const auto& group = arm.pool_groups(0);
+    ASSERT_EQ(group.dst_device_block_ids_size(), 2);
+    EXPECT_EQ(group.dst_device_block_ids(0), 7 + idx);
+    EXPECT_EQ(group.dst_device_block_ids(1), 9 + idx);
+    ASSERT_EQ(group.dst_expected_extent_bytes_size(), 2);
+    EXPECT_EQ(group.dst_expected_extent_bytes(0), 1024);
+    EXPECT_EQ(group.dst_expected_extent_bytes(1), 1024);
+    EXPECT_EQ(group.expected_pushes(), 2);
+    ASSERT_EQ(arm.shard_push_schedules_size(), 1);
+    ASSERT_TRUE(arm.shard_push_schedules().contains(idx));
+    const auto& schedule = arm.shard_push_schedules().at(idx);
+    ASSERT_EQ(schedule.entries_size(), 2);
+    for (int e = 0; e < 2; ++e) {
+      const auto& entry = schedule.entries(e);
+      EXPECT_EQ(entry.dst_peer(), absl::StrCat("10.0.0.2:", 9400 + idx));
+      EXPECT_EQ(entry.dst_block_id(), 7 + idx + 2 * e);
+      EXPECT_EQ(entry.src_block_id(), 10 * (idx + 1) + idx + 2 * e);
+      EXPECT_EQ(entry.dst_offset_bytes(), 0);
+      EXPECT_EQ(entry.size_bytes(), 1024);
+    }
+  }
+  // Each sender pushes its two pages to its own replica only.
+  for (int i = 2; i < 4; ++i) {
+    tpu_sync::rpc::ControlRequest dispatch;
+    ASSERT_TRUE(dispatch.ParseFromString(transport_.calls_[i].second));
+    const auto& start_req = dispatch.start_transfer_request();
+    EXPECT_TRUE(start_req.is_sender());
+    EXPECT_EQ(start_req.dst_units_size(), 2);
+    ASSERT_EQ(start_req.pool_groups_size(), 1);
+    EXPECT_EQ(start_req.pool_groups(0).dst_device_block_ids_size(), 4);
+    ASSERT_EQ(start_req.shard_push_schedules_size(), 1);
+    const auto& schedule = start_req.shard_push_schedules().at(0);
+    ASSERT_EQ(schedule.entries_size(), 2);
+    EXPECT_EQ(schedule.entries(0).dst_peer(), schedule.entries(1).dst_peer());
+  }
+}
+
+TEST_F(ReshardStackTest, HeadUniquePartialTailLandsOnItsOwner) {
+  RegisterReplicaPair("req-ht", 81, /*pages=*/3, /*tail_bytes=*/512);
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-ht", 81, 2, {7, 8, 9}, /*dst_skip=*/{},
+                 /*num_dst=*/2, /*dst_replica_group_size=*/2);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  const tpu_sync::rpc::StartTransferRequest arm0 = ArmFor(0, 2);
+  ASSERT_EQ(arm0.pool_groups_size(), 1);
+  ASSERT_EQ(arm0.pool_groups(0).dst_device_block_ids_size(), 2);
+  EXPECT_EQ(arm0.pool_groups(0).dst_device_block_ids(1), 9);
+  ASSERT_EQ(arm0.pool_groups(0).dst_expected_extent_bytes_size(), 2);
+  EXPECT_EQ(arm0.pool_groups(0).dst_expected_extent_bytes(0), 1024);
+  EXPECT_EQ(arm0.pool_groups(0).dst_expected_extent_bytes(1), 512);
+  EXPECT_EQ(arm0.pool_groups(0).expected_pushes(), 2);
+  const tpu_sync::rpc::StartTransferRequest arm1 = ArmFor(1, 2);
+  ASSERT_EQ(arm1.pool_groups(0).dst_device_block_ids_size(), 1);
+  EXPECT_EQ(arm1.pool_groups(0).dst_device_block_ids(0), 8);
+  ASSERT_EQ(arm1.pool_groups(0).dst_expected_extent_bytes_size(), 1);
+  EXPECT_EQ(arm1.pool_groups(0).dst_expected_extent_bytes(0), 1024);
+  EXPECT_EQ(arm1.pool_groups(0).expected_pushes(), 1);
+  EXPECT_EQ(arm1.expected_block_count(), 1);
+}
+
+TEST_F(ReshardStackTest, HeadUniqueClipRebasesTheOwnerRuleOntoTheSuffix) {
+  RegisterReplicaPair("req-hc", 82, /*pages=*/4);
+  // One page of local prefix: the suffix is pages 1..3 at destination
+  // indices 0..2, so replica 0 lands source pages 1 and 3.
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hc", 82, 2, {8, 9, 10}, /*dst_skip=*/{1024},
+                 /*num_dst=*/2, /*dst_replica_group_size=*/2);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  const tpu_sync::rpc::StartTransferRequest arm0 = ArmFor(0, 2);
+  ASSERT_EQ(arm0.pool_groups(0).dst_device_block_ids_size(), 2);
+  EXPECT_EQ(arm0.pool_groups(0).dst_device_block_ids(0), 8);
+  EXPECT_EQ(arm0.pool_groups(0).dst_device_block_ids(1), 10);
+  const auto& schedule0 = arm0.shard_push_schedules().at(0);
+  ASSERT_EQ(schedule0.entries_size(), 2);
+  EXPECT_EQ(schedule0.entries(0).src_block_id(), 11);
+  EXPECT_EQ(schedule0.entries(1).src_block_id(), 13);
+  const tpu_sync::rpc::StartTransferRequest arm1 = ArmFor(1, 2);
+  ASSERT_EQ(arm1.pool_groups(0).dst_device_block_ids_size(), 1);
+  EXPECT_EQ(arm1.pool_groups(0).dst_device_block_ids(0), 9);
+  const auto& schedule1 = arm1.shard_push_schedules().at(1);
+  ASSERT_EQ(schedule1.entries_size(), 1);
+  EXPECT_EQ(schedule1.entries(0).src_block_id(), 22);
+}
+
+TEST_F(ReshardStackTest, HeadUniqueGroupSizeOneIsTheReplicatedPlan) {
+  RegisterReplicaPair("req-hr", 83, /*pages=*/4);
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hr", 83, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                 /*num_dst=*/2, /*dst_replica_group_size=*/1);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  for (int idx = 0; idx < 2; ++idx) {
+    const tpu_sync::rpc::StartTransferRequest arm = ArmFor(idx, 2);
+    EXPECT_EQ(arm.expected_block_count(), 4);
+    EXPECT_EQ(arm.pool_groups(0).dst_device_block_ids_size(), 4);
+    EXPECT_EQ(arm.pool_groups(0).expected_pushes(), 2);
+    EXPECT_EQ(arm.shard_push_schedules().at(idx).entries_size(), 4);
+  }
+}
+
+TEST_F(ReshardStackTest, HeadUniqueLeavesPageIndexedTagsReplicated) {
+  RegisterShardedPair();
+  ASSERT_TRUE(RegisterRoutedSpans(0, "req-hp", 84, 3,
+                                  {{0, 0, 0, 512, 0}, {512, 0, 0, 512, 1}})
+                  .success());
+  ASSERT_TRUE(RegisterRoutedSpans(1, "req-hp", 84, 5,
+                                  {{0, 1, 0, 512, 0}, {512, 1, 0, 512, 1}})
+                  .success());
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hp", 84, 2, {7, 9}, /*dst_skip=*/{}, /*num_dst=*/2,
+                 /*dst_replica_group_size=*/2);
+  ASSERT_TRUE(resp.success()) << resp.message();
+  for (int idx = 0; idx < 2; ++idx) {
+    const tpu_sync::rpc::StartTransferRequest arm = ArmFor(idx, 2);
+    EXPECT_EQ(arm.expected_block_count(), 2);
+    EXPECT_EQ(arm.pool_groups(0).dst_device_block_ids_size(), 2);
+    EXPECT_EQ(arm.shard_push_schedules_size(), 2);
+  }
+}
+
+TEST_F(ReshardStackTest, HeadUniqueRefusesReplicatedSpans) {
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/64, /*num_dst=*/2);
+  ASSERT_TRUE(RegisterRoutedGlobalSpans(0, "req-hx", 85, {10, 11},
+                                        {{0, 0, 0, 1024, -1},
+                                         {1, 0, 1024, 1024, -1}})
+                  .success());
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hx", 85, 1, {7, 8}, /*dst_skip=*/{}, /*num_dst=*/2,
+                 /*dst_replica_group_size=*/2);
+  EXPECT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(),
+              HasSubstr("Head-unique transfer requires every global-space "
+                        "byte span"));
+}
+
+TEST_F(ReshardStackTest, HeadUniqueRefusesMixedDeclarationVersions) {
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/64, /*num_dst=*/2);
+  // Replica 0 declares global-space spans, replica 1 a page-indexed span
+  // of the same tag.
+  ASSERT_TRUE(RegisterRoutedGlobalSpans(0, "req-hm", 86, {10, 11},
+                                        {{0, 0, 0, 1024, 0},
+                                         {1, 0, 1024, 1024, 0}})
+                  .success());
+  ASSERT_TRUE(RegisterRoutedSpans(1, "req-hm", 86, 20, {{0, 0, 0, 1024, 1}})
+                  .success());
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hm", 86, 2, {7, 8}, /*dst_skip=*/{}, /*num_dst=*/2,
+                 /*dst_replica_group_size=*/2);
+  EXPECT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(), HasSubstr("mixes page-indexed"));
+}
+
+TEST_F(ReshardStackTest, HeadUniqueNeedsOnePagePerReplica) {
+  RegisterReplicaPair("req-hn", 87, /*pages=*/1);
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hn", 87, 2, {7}, /*dst_skip=*/{}, /*num_dst=*/2,
+                 /*dst_replica_group_size=*/2);
+  EXPECT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(), HasSubstr("needs at least 2 destination pages"));
+}
+
+TEST_F(ReshardStackTest, HeadUniqueGroupSizeMustDivideDestinations) {
+  RegisterReplicaPair("req-hd", 88, /*pages=*/4);
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hd", 88, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                 /*num_dst=*/2, /*dst_replica_group_size=*/3);
+  EXPECT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(), HasSubstr("must divide the 2 destination units"));
+}
+
+TEST_F(ReshardStackTest, HeadUniqueRefusesAPageMissingFromItsOwner) {
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/64, /*num_dst=*/2);
+  // Replica 0 declares both pages; replica 1 declares page 0 only, so page
+  // 1 has no owner once replica 0's copy of it is dropped.
+  ASSERT_TRUE(RegisterRoutedGlobalSpans(0, "req-hg", 89, {10, 11},
+                                        {{0, 0, 0, 1024, 0},
+                                         {1, 0, 1024, 1024, 0}})
+                  .success());
+  ASSERT_TRUE(RegisterRoutedGlobalSpans(1, "req-hg", 89, {20},
+                                        {{0, 0, 0, 1024, 1}})
+                  .success());
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-hg", 89, 2, {7, 8}, /*dst_skip=*/{}, /*num_dst=*/2,
+                 /*dst_replica_group_size=*/2);
+  EXPECT_FALSE(resp.success());
+  EXPECT_THAT(resp.message(),
+              HasSubstr("Destination block index 1 has no declared coverage "
+                        "for tag 'fa' at destination group 0"));
 }
 
 TEST_F(ReshardStackTest, StridedGlobalSpansStayOneEntryPerDestination) {

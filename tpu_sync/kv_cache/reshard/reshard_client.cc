@@ -87,6 +87,9 @@ tpu_sync::rpc::ControlRequest ReshardClient::BuildRegisterWorkUnit(
       pool_proto->set_block_stride_bytes(pool.block_stride_bytes);
       pool_proto->set_num_blocks(pool.num_blocks);
       pool_proto->set_dtype_tag(pool.dtype_tag);
+      if (pool.dst_pool_ordinal >= 0) {
+        pool_proto->set_dst_pool_ordinal(pool.dst_pool_ordinal);
+      }
       for (const ClientPoolRegion& region : pool.regions) {
         tpu_sync::rpc::RegionSpecProto* region_proto =
             pool_proto->add_regions();
@@ -235,6 +238,9 @@ tpu_sync::rpc::ControllerRequest ReshardClient::BuildStartTransfer(
   // keeps skip-free requests byte-identical to pre-clip encodings.
   for (int64_t skip : args.dst_skip_bytes) {
     coord->add_dst_skip_bytes(skip);
+  }
+  if (args.dst_replica_group_size > 1) {
+    coord->set_dst_replica_group_size(args.dst_replica_group_size);
   }
   return req;
 }

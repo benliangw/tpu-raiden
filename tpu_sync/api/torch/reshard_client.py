@@ -53,6 +53,17 @@ SUPPORTS_DST_SKIP_BYTES = bool(
 SUPPORTS_REQUEST_BLOCK_STATUS = bool(
     getattr(_impl, "reshard_client_supports_request_block_status", False)
 )
+# True iff register_work_unit carries a pool's dst_pool_ordinal and the
+# planner pairs a tag's pools across source units (pipeline stages holding
+# layer subsets) by it; absent on older shims, so consumers must getattr.
+SUPPORTS_POOL_ORDINALS = bool(
+    getattr(_impl, "reshard_client_supports_pool_ordinals", False)
+)
+# True iff coordinate_transfer accepts dst_replica_group_size (head-unique
+# transfer); absent on older shims, so consumers must getattr.
+SUPPORTS_DST_REPLICA_GROUPS = bool(
+    getattr(_impl, "reshard_client_supports_dst_replica_groups", False)
+)
 
 # GetRequestBlockStatusResponse.Status values returned by
 # get_request_block_status.
@@ -121,6 +132,7 @@ def _pool_dict(pool: Any) -> dict:
         "num_units": int(rget("num_units", 0)),
         "units_per_stride": int(rget("units_per_stride", 1)),
     })
+  ordinal = get("dst_pool_ordinal", None)
   return {
       "tag": str(get("tag", "")),
       "storage_index": int(get("storage_index", 0)),
@@ -129,6 +141,7 @@ def _pool_dict(pool: Any) -> dict:
       "num_blocks": int(get("num_blocks", 0)),
       "dtype_tag": str(get("dtype_tag", "")),
       "regions": regions,
+      "dst_pool_ordinal": -1 if ordinal is None else int(ordinal),
   }
 
 
@@ -235,6 +248,7 @@ class ReshardClient:
       transfer_pool_tags: Optional[typing.Sequence[str]] = None,
       dst_block_counts: Optional[typing.Sequence[int]] = None,
       dst_skip_bytes: Optional[typing.Sequence[int]] = None,
+      dst_replica_group_size: int = 1,
   ) -> bool:
     # num_tokens accepted for caller compatibility, retired from the wire
     # (facade parity); shard_push_schedules is a legacy-relay parameter the
@@ -269,6 +283,7 @@ class ReshardClient:
             [int(s) for s in (dst_skip_bytes or ())]
             if dst_skip_bytes and any(int(s) != 0 for s in dst_skip_bytes)
             else [],
+            int(dst_replica_group_size),
         ))
 
   def start_transfer(self, *args, **kwargs) -> bool:

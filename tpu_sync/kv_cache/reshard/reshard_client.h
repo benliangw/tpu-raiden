@@ -64,6 +64,8 @@ struct ClientPoolSpec {
   int64_t num_blocks = 0;
   std::string dtype_tag;
   std::vector<ClientPoolRegion> regions;
+  // PoolSpecProto.dst_pool_ordinal; negative = absent.
+  int32_t dst_pool_ordinal = -1;
 };
 
 struct ClientByteSpan {
@@ -133,6 +135,8 @@ struct StartTransferArgs {
   // Per-tag destination clip; `if dst_skip_bytes:` — truthy, so empty
   // (no clip) is absent and skip-free encodings stay byte-identical.
   std::vector<int64_t> dst_skip_bytes;
+  // Head-unique transfer group size; 1 (replicated) is absent on the wire.
+  int32_t dst_replica_group_size = 1;
   // num_tokens is accepted by the shim for caller compatibility and
   // dropped, exactly like the facade (retired from the wire).
 };

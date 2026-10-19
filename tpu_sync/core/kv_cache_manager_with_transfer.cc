@@ -609,6 +609,13 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardPush(
     return absl::StrCat("uuid=", plan.uuid(),
                         " src_blocks=", src_block_ids.size());
   });
+  // One lane covers the whole send unless its staging leases are taken
+  // first, in which case ExecutePush takes the lane after them.
+  const absl::Time entry = absl::Now();
+  const PoolReshardSenderOptions& options = PoolReshardSenderOptions::FromEnv();
+  PoolReshardSenderLaneHold lane(&sender_lanes_);
+  const absl::Duration lane_wait =
+      options.lease_first ? absl::ZeroDuration() : lane.Acquire();
   {
     absl::MutexLock lock(mu_);
     auto existing = active_pool_reshard_sends_.find(plan.uuid());
@@ -634,7 +641,8 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardPush(
     active_pool_reshard_sends_[plan.uuid()] = state;
   }
 
-  return state->ExecutePush(*this, src_block_ids);
+  return state->ExecutePush(*this, src_block_ids, options, &lane, entry,
+                            lane_wait);
 }
 
 absl::Status KVCacheManagerWithTransfer::PoolReshardRegisterRecv(
@@ -1257,12 +1265,13 @@ StagingBlockAllocator::AcquireWithTimeout(
 
 absl::Status StagingBlockAllocator::AcquirePoolStagingLease(
     uint64_t uuid, size_t storage_index,
-    absl::Span<const int64_t> device_block_ids) {
+    absl::Span<const int64_t> device_block_ids, bool contiguous) {
   if (base_ == nullptr) {
     return absl::FailedPreconditionError("KVCacheManagerBase is null");
   }
   return base_->AcquirePoolStagingLease(uuid, storage_index, device_block_ids,
-                                        base_->pool_staging_lease_timeout());
+                                        base_->pool_staging_lease_timeout(),
+                                        contiguous);
 }
 
 void StagingBlockAllocator::ReleasePoolStagingLeases(uint64_t uuid) {

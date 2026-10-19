@@ -18,6 +18,8 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -33,8 +35,10 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tpu_sync/common/trace.h"
 #include "tpu_sync/core/kv_cache_manager_with_transfer.h"
@@ -165,14 +169,73 @@ ReshardSendSession::~ReshardSendSession() {
   ReleaseLeasesLocked();
 }
 
-absl::Status ReshardSendSession::ExecutePush(
-    KVCacheManagerWithTransfer& manager,
-    absl::Span<const int64_t> src_block_ids) {
-  {
-    absl::MutexLock lock(mu_);
-    ++in_flight_;
-    manager_ = &manager;
+namespace {
+
+int EnvInt(const char* name, int fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') return fallback;
+  int parsed = 0;
+  if (!absl::SimpleAtoi(value, &parsed)) {
+    LOG(WARNING) << name << "=" << value << " is not an integer; using "
+                 << fallback;
+    return fallback;
   }
+  return parsed;
+}
+
+double MsBetween(absl::Time from, absl::Time to) {
+  return absl::ToDoubleMilliseconds(to - from);
+}
+
+}  // namespace
+
+const PoolReshardSenderOptions& PoolReshardSenderOptions::FromEnv() {
+  static const PoolReshardSenderOptions* const options = [] {
+    auto* o = new PoolReshardSenderOptions();
+    o->lanes = std::max(1, EnvInt("TPU_RAIDEN_SENDER_LANES", 1));
+    o->lease_first = EnvInt("TPU_RAIDEN_SENDER_LEASE_FIRST", 0) != 0;
+    o->batch_issue = EnvInt("TPU_RAIDEN_SENDER_BATCH_ISSUE", 0) != 0;
+    o->coalesce = EnvInt("TPU_RAIDEN_SENDER_COALESCE", 0) != 0;
+    o->timing = EnvInt("TPU_RAIDEN_SENDER_TIMING", 0) != 0;
+    LOG(INFO) << "Pool reshard sender: lanes=" << o->lanes
+              << " lease_first=" << o->lease_first
+              << " batch_issue=" << o->batch_issue
+              << " coalesce=" << o->coalesce << " timing=" << o->timing;
+    return o;
+  }();
+  return *options;
+}
+
+PoolReshardSenderLanes::PoolReshardSenderLanes(int lanes)
+    : free_(std::max(1, lanes)) {}
+
+void PoolReshardSenderLanes::Acquire() {
+  absl::MutexLock lock(mu_);
+  mu_.Await(absl::Condition(
+      +[](int* free) { return *free > 0; }, &free_));
+  --free_;
+}
+
+void PoolReshardSenderLanes::Release() {
+  absl::MutexLock lock(mu_);
+  ++free_;
+}
+
+PoolReshardSenderLaneHold::~PoolReshardSenderLaneHold() {
+  if (held_) lanes_->Release();
+}
+
+absl::Duration PoolReshardSenderLaneHold::Acquire() {
+  if (held_ || lanes_ == nullptr) return absl::ZeroDuration();
+  const absl::Time start = absl::Now();
+  lanes_->Acquire();
+  held_ = true;
+  return absl::Now() - start;
+}
+
+std::vector<kv_cache::KVCacheManagerBase::PoolBlockList>
+ReshardSendSession::PoolBlockLists(
+    absl::Span<const int64_t> src_block_ids) const {
   // Multi-tag plans scope each pool's staging and pushes to its group's
   // entries; the flat src_block_ids argument is the legacy single-tag
   // whole-plan block list.
@@ -191,21 +254,29 @@ absl::Status ReshardSendSession::ExecutePush(
       plan_.shard_push_schedules().size() == 1) {
     local_schedule_it = plan_.shard_push_schedules().begin();
   }
-
+  // Group index -> the group's source blocks on this sender.
+  std::map<int, std::vector<int64_t>> group_src_ids;
+  std::vector<kv_cache::KVCacheManagerBase::PoolBlockList> pools;
   for (int32_t encoded_pool_idx : plan_.transfer_pool_indices()) {
     const size_t pool_idx = static_cast<size_t>(encoded_pool_idx);
-    std::vector<int64_t> pool_src_block_ids(src_block_ids.begin(),
-                                            src_block_ids.end());
+    kv_cache::KVCacheManagerBase::PoolBlockList pool{pool_idx, {}};
     if (local_schedule_it != plan_.shard_push_schedules().end()) {
       const int group_idx = pool_group_index(pool_idx);
-      std::set<int64_t> group_src_ids;
-      for (const auto& entry : local_schedule_it->second.entries()) {
-        if (entry.pool_group() == group_idx) {
-          group_src_ids.insert(static_cast<int64_t>(entry.src_block_id()));
+      auto cached = group_src_ids.find(group_idx);
+      if (cached == group_src_ids.end()) {
+        std::set<int64_t> ids;
+        for (const auto& entry : local_schedule_it->second.entries()) {
+          if (entry.pool_group() == group_idx) {
+            ids.insert(static_cast<int64_t>(entry.src_block_id()));
+          }
         }
+        cached = group_src_ids
+                     .emplace(group_idx,
+                              std::vector<int64_t>(ids.begin(), ids.end()))
+                     .first;
       }
-      pool_src_block_ids.assign(group_src_ids.begin(), group_src_ids.end());
-      if (pool_src_block_ids.empty()) {
+      pool.block_ids = cached->second;
+      if (pool.block_ids.empty()) {
         // This sender owns none of the group's bytes (e.g. a PCP rank whose
         // interleave slices all fall past a short prefix, or a state group
         // this sender routes to no destination): the pool produces no push
@@ -213,45 +284,199 @@ absl::Status ReshardSendSession::ExecutePush(
         // receiver's expected pushes count only senders with scheduled pairs.
         continue;
       }
+    } else {
+      pool.block_ids.assign(src_block_ids.begin(), src_block_ids.end());
     }
-    // Bounded host staging: lease one arena slot per source page of this
-    // pool's storage for the transfer before staging its bytes (no-op on
-    // full-mirror storages). Released in SettleLocked.
-    if (const kv_cache::PoolSpec* pool_spec = base_->pool(pool_idx);
-        pool_spec != nullptr) {
-      absl::Status lease_status = staging_allocator_->AcquirePoolStagingLease(
-          uuid_, pool_spec->storage_index, pool_src_block_ids);
-      if (!lease_status.ok()) {
-        RecordPushCompletion(manager, lease_status);
-        EndOp();
-        return lease_status;
+    pools.push_back(std::move(pool));
+  }
+  return pools;
+}
+
+absl::Status ReshardSendSession::LeasePool(
+    const kv_cache::KVCacheManagerBase::PoolBlockList& pool, bool contiguous) {
+  // Bounded host staging: lease one arena slot per source page of this
+  // pool's storage for the transfer before staging its bytes (no-op on
+  // full-mirror storages). Released in SettleLocked.
+  const kv_cache::PoolSpec* pool_spec = base_->pool(pool.pool_idx);
+  if (pool_spec == nullptr) return absl::OkStatus();
+  return staging_allocator_->AcquirePoolStagingLease(
+      uuid_, pool_spec->storage_index, pool.block_ids, contiguous);
+}
+
+absl::Status ReshardSendSession::IssuePool(
+    KVCacheManagerWithTransfer& manager,
+    const kv_cache::KVCacheManagerBase::PoolBlockList& pool) {
+  const size_t pool_idx = pool.pool_idx;
+  ABSL_ASSIGN_OR_RETURN(raiden::PjRtCopyFuture pool_future,
+                        base_->D2hPoolBlocks(pool_idx, pool.block_ids,
+                                             /*shard_idx=*/std::nullopt,
+                                             uuid_));
+  {
+    absl::MutexLock lock(mu_);
+    d2h_futures_.push_back(pool_future);
+    ++in_flight_;
+  }
+  pool_future.OnReady(
+      [self = shared_from_this(), &manager, pool_idx](auto status_or) {
+        absl::Cleanup end_op = [self]() { self->EndOp(); };
+        self->MarkD2hReady();
+        if (!status_or.ok()) {
+          self->RecordPushCompletion(manager, status_or.status());
+          return;
+        }
+        self->StartPoolPush(manager, pool_idx);
+      });
+  return absl::OkStatus();
+}
+
+absl::Status ReshardSendSession::IssueBatched(
+    KVCacheManagerWithTransfer& manager,
+    std::vector<kv_cache::KVCacheManagerBase::PoolBlockList> pools,
+    bool merge_adjacent) {
+  int64_t copies = 0;
+  ABSL_ASSIGN_OR_RETURN(
+      raiden::PjRtCopyFuture future,
+      base_->D2hPoolBlocksBatched(pools, uuid_, merge_adjacent, &copies));
+  std::vector<size_t> pool_indices;
+  pool_indices.reserve(pools.size());
+  for (const auto& pool : pools) pool_indices.push_back(pool.pool_idx);
+  {
+    absl::MutexLock lock(mu_);
+    d2h_futures_.push_back(future);
+    ++in_flight_;
+    timing_.copies = copies;
+  }
+  future.OnReady([self = shared_from_this(), &manager,
+                  pool_indices = std::move(pool_indices)](auto status_or) {
+    absl::Cleanup end_op = [self]() { self->EndOp(); };
+    self->MarkD2hReady();
+    if (!status_or.ok()) {
+      self->RecordPushCompletion(manager, status_or.status());
+      return;
+    }
+    for (size_t pool_idx : pool_indices) {
+      self->StartPoolPush(manager, pool_idx);
+    }
+  });
+  return absl::OkStatus();
+}
+
+void ReshardSendSession::MarkD2hReady() {
+  absl::MutexLock lock(mu_);
+  if (timing_.enabled) timing_.d2h_ready = absl::Now();
+}
+
+absl::Status ReshardSendSession::ExecutePush(
+    KVCacheManagerWithTransfer& manager,
+    absl::Span<const int64_t> src_block_ids) {
+  PoolReshardSenderOptions options;
+  return ExecutePush(manager, src_block_ids, options, /*lane=*/nullptr,
+                     absl::Now(), absl::ZeroDuration());
+}
+
+absl::Status ReshardSendSession::ExecutePush(
+    KVCacheManagerWithTransfer& manager,
+    absl::Span<const int64_t> src_block_ids,
+    const PoolReshardSenderOptions& options, PoolReshardSenderLaneHold* lane,
+    absl::Time entry, absl::Duration lane_wait) {
+  const absl::Time start = absl::Now();
+  std::vector<kv_cache::KVCacheManagerBase::PoolBlockList> pools =
+      PoolBlockLists(src_block_ids);
+  {
+    absl::MutexLock lock(mu_);
+    ++in_flight_;
+    manager_ = &manager;
+    timing_.enabled = options.timing;
+    timing_.start = entry;
+    timing_.lane_wait_ms = absl::ToDoubleMilliseconds(lane_wait);
+    timing_.create_ms = absl::ToDoubleMilliseconds(start - entry - lane_wait);
+    timing_.pools = static_cast<int64_t>(pools.size());
+    timing_.lanes = options.lanes;
+    timing_.lease_first = options.lease_first;
+    timing_.batch_issue = options.batch_issue;
+    timing_.coalesce = options.coalesce;
+    for (const auto& pool : pools) {
+      timing_.fa_blocks =
+          std::max(timing_.fa_blocks, static_cast<int64_t>(pool.block_ids.size()));
+    }
+  }
+  const auto fail = [&](const absl::Status& status) {
+    RecordPushCompletion(manager, status);
+    EndOp();
+    return status;
+  };
+  absl::Time leased = start;
+  absl::Time issue_start = start;
+  if (options.lease_first || options.batch_issue) {
+    const bool contiguous = options.batch_issue && options.coalesce;
+    for (const auto& pool : pools) {
+      absl::Status status = LeasePool(pool, contiguous);
+      if (!status.ok()) return fail(status);
+    }
+    leased = absl::Now();
+    absl::Duration waited = lane != nullptr ? lane->Acquire() : absl::ZeroDuration();
+    issue_start = absl::Now();
+    if (options.batch_issue) {
+      absl::Status status =
+          IssueBatched(manager, std::move(pools), options.coalesce);
+      if (!status.ok()) return fail(status);
+    } else {
+      for (const auto& pool : pools) {
+        absl::Status status = IssuePool(manager, pool);
+        if (!status.ok()) return fail(status);
       }
     }
-    absl::StatusOr<raiden::PjRtCopyFuture> future = base_->D2hPoolBlocks(
-        pool_idx, pool_src_block_ids, /*shard_idx=*/std::nullopt, uuid_);
-    if (!future.ok()) {
-      RecordPushCompletion(manager, future.status());
-      EndOp();
-      return future.status();
-    }
-    raiden::PjRtCopyFuture pool_future = *std::move(future);
-    {
+    absl::MutexLock lock(mu_);
+    timing_.lane_wait_ms += absl::ToDoubleMilliseconds(waited);
+  } else {
+    if (lane != nullptr) {
+      absl::Duration waited = lane->Acquire();
       absl::MutexLock lock(mu_);
-      d2h_futures_.push_back(pool_future);
-      ++in_flight_;
+      timing_.lane_wait_ms += absl::ToDoubleMilliseconds(waited);
     }
-    pool_future.OnReady(
-        [self = shared_from_this(), &manager, pool_idx](auto status_or) {
-          absl::Cleanup end_op = [self]() { self->EndOp(); };
-          if (!status_or.ok()) {
-            self->RecordPushCompletion(manager, status_or.status());
-            return;
-          }
-          self->StartPoolPush(manager, pool_idx);
-        });
+    issue_start = absl::Now();
+    absl::Duration lease_time = absl::ZeroDuration();
+    for (const auto& pool : pools) {
+      const absl::Time lease_start = absl::Now();
+      absl::Status status = LeasePool(pool, /*contiguous=*/false);
+      lease_time += absl::Now() - lease_start;
+      if (!status.ok()) return fail(status);
+      status = IssuePool(manager, pool);
+      if (!status.ok()) return fail(status);
+    }
+    leased = start + lease_time;
+    issue_start += lease_time;
+  }
+  {
+    absl::MutexLock lock(mu_);
+    timing_.lease_ms = MsBetween(start, leased);
+    timing_.issue_ms = MsBetween(issue_start, absl::Now());
   }
   EndOp();
   return absl::OkStatus();
+}
+
+void ReshardSendSession::LogTimingLocked() {
+  if (!timing_.enabled) return;
+  const absl::Time now = absl::Now();
+  const std::string line = absl::StrCat(
+      "{\"event\": \"raiden_pool_reshard_sender_timing\", \"uuid\": ", uuid_,
+      ", \"req_id\": \"", req_id_, "\", \"ok\": ", status_.ok() ? "true" : "false",
+      ", \"blocks\": ", timing_.fa_blocks, ", \"pools\": ", timing_.pools,
+      ", \"copies\": ", timing_.copies, ", \"lanes\": ", timing_.lanes,
+      ", \"lease_first\": ", timing_.lease_first ? 1 : 0,
+      ", \"batch_issue\": ", timing_.batch_issue ? 1 : 0,
+      ", \"coalesce\": ", timing_.coalesce ? 1 : 0,
+      ", \"lane_wait_ms\": ", timing_.lane_wait_ms,
+      ", \"create_ms\": ", timing_.create_ms,
+      ", \"lease_ms\": ", timing_.lease_ms,
+      ", \"issue_ms\": ", timing_.issue_ms, ", \"d2h_done_ms\": ",
+      timing_.d2h_ready == absl::Time() ? -1.0
+                                        : MsBetween(timing_.start,
+                                                    timing_.d2h_ready),
+      ", \"settle_ms\": ", MsBetween(timing_.start, now), "}");
+  std::fprintf(stderr, "%s\n", line.c_str());
+  std::fflush(stderr);
 }
 
 void ReshardSendSession::StartPoolPush(KVCacheManagerWithTransfer& manager,
@@ -440,6 +665,7 @@ void ReshardSendSession::SettleLocked() {
   // host staging arena slots and mark done atomically under |mu_|.
   ReleaseLeasesLocked();
   done_ = true;
+  LogTimingLocked();
 }
 
 }  // namespace tpu_raiden

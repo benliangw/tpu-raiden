@@ -58,6 +58,14 @@ message CoordinateTransferRequest {
   // tags whose declarations use dst_space_version=1. The controller
   // attaches no meaning beyond the byte arithmetic.
   repeated int64 dst_skip_bytes = 15;
+  // Head-unique transfer: destination units form consecutive groups of this
+  // size holding the same KV (the replicas of one KV head). For a
+  // request-global (dst_space_version=1) tag the planner keeps, of each
+  // destination page p, only the span routed to replica p % size of its
+  // group; every receiver lands its own pages and the consumer copies the
+  // rest over its device interconnect. Page-indexed tags are unaffected.
+  // Absent or 1 = replicated (every receiver lands the whole transfer).
+  int32 dst_replica_group_size = 16;
 }
 
 // One contiguous (or uniformly strided) byte copy between one source block

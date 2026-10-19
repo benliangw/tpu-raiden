@@ -2064,9 +2064,51 @@ KVCacheManagerBase::PoolStagingLeaseSnapshot(size_t storage_idx,
   return it == leases.end() ? nullptr : it->second;
 }
 
+namespace {
+
+// Picks `count` slots out of `free_slots` for the consecutive block ids of one
+// run: the lowest run of `count` consecutive free slots, or failing that the
+// longest free run (the caller asks again for the rest). Returns the slots in
+// block order and removes them from `free_slots`.
+std::vector<int32_t> TakeSlotRun(std::vector<int32_t>& free_slots,
+                                 size_t count) {
+  std::vector<int32_t> sorted(free_slots);
+  std::sort(sorted.begin(), sorted.end());
+  size_t best_start = 0;
+  size_t best_len = 0;
+  size_t run_start = 0;
+  for (size_t i = 0; i < sorted.size(); ++i) {
+    if (i > 0 && sorted[i] != sorted[i - 1] + 1) {
+      run_start = i;
+    }
+    const size_t run_len = i - run_start + 1;
+    if (run_len > best_len) {
+      best_start = run_start;
+      best_len = run_len;
+    }
+    if (run_len == count) {
+      best_start = run_start;
+      best_len = run_len;
+      break;
+    }
+  }
+  const size_t take = std::min(count, best_len);
+  std::vector<int32_t> taken(sorted.begin() + best_start,
+                             sorted.begin() + best_start + take);
+  absl::flat_hash_set<int32_t> taken_set(taken.begin(), taken.end());
+  free_slots.erase(std::remove_if(free_slots.begin(), free_slots.end(),
+                                  [&](int32_t slot) {
+                                    return taken_set.contains(slot);
+                                  }),
+                   free_slots.end());
+  return taken;
+}
+
+}  // namespace
+
 absl::Status KVCacheManagerBase::AcquirePoolStagingLease(
     uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids,
-    absl::Duration timeout) {
+    absl::Duration timeout, bool contiguous) {
   absl::MutexLock l(staging_mu_);
   if (storage_idx >= pool_staging_.size() ||
       !pool_staging_[storage_idx].bounded) {
@@ -2113,11 +2155,31 @@ absl::Status KVCacheManagerBase::AcquirePoolStagingLease(
   if (auto it = st.leases.find(uuid); it != st.leases.end()) {
     *lease = *it->second;  // copy-on-write: readers hold the old snapshot
   }
-  for (int64_t block_id : missing) {
-    const int32_t slot = st.free_slots.back();
-    st.free_slots.pop_back();
-    lease->slot_by_block[block_id] = slot;
-    lease->slots.push_back(slot);
+  if (contiguous) {
+    std::sort(missing.begin(), missing.end());
+    size_t i = 0;
+    while (i < missing.size()) {
+      size_t run_end = i + 1;
+      while (run_end < missing.size() &&
+             missing[run_end] == missing[run_end - 1] + 1) {
+        ++run_end;
+      }
+      while (i < run_end) {
+        std::vector<int32_t> slots = TakeSlotRun(st.free_slots, run_end - i);
+        for (int32_t slot : slots) {
+          lease->slot_by_block[missing[i]] = slot;
+          lease->slots.push_back(slot);
+          ++i;
+        }
+      }
+    }
+  } else {
+    for (int64_t block_id : missing) {
+      const int32_t slot = st.free_slots.back();
+      st.free_slots.pop_back();
+      lease->slot_by_block[block_id] = slot;
+      lease->slots.push_back(slot);
+    }
   }
   st.leases[uuid] = std::move(lease);
   return absl::OkStatus();
@@ -2416,34 +2478,10 @@ std::vector<size_t> KVCacheManagerBase::PoolIndicesWithTag(
   return result;
 }
 
-absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::CopyPoolBlocks(
-    size_t pool_idx, absl::Span<const int64_t> block_ids,
-    std::optional<size_t> shard_idx, bool device_to_host,
-    std::optional<uint64_t> uuid) {
-  const absl::Time copy_start = absl::Now();
-  EnsureImplicitPools();
-  if (pool_idx >= pools_.size()) {
-    return absl::OutOfRangeError(absl::StrCat(
-        "pool index ", pool_idx, " out of range: ", pools_.size(), " pools"));
-  }
-  const PoolSpec& pool = pools_[pool_idx];
-  if (pool.storage_index >= buffer_holds_.size() ||
-      pool.storage_index >= layers_.size()) {
-    return absl::FailedPreconditionError(
-        "pool storage has no device buffers (host-only manager)");
-  }
-  if (shard_idx.has_value() && *shard_idx >= num_shards_) {
-    return absl::OutOfRangeError("shard index out of range");
-  }
-
-  // Device side: the pool's declared-live extents at storage offsets. Host
-  // side: the same offsets on a full mirror, or the leased staging slot of
-  // each block on a bounded storage (host_off = dev_off + (slot-block)*stride).
-  struct HostDeviceExtent {
-    int64_t device_offset = 0;
-    int64_t host_offset = 0;
-    int64_t size = 0;
-  };
+absl::StatusOr<std::vector<KVCacheManagerBase::HostDeviceExtent>>
+KVCacheManagerBase::PoolHostDeviceExtents(const PoolSpec& pool,
+                                          absl::Span<const int64_t> block_ids,
+                                          std::optional<uint64_t> uuid) const {
   std::vector<HostDeviceExtent> extents;
   std::shared_ptr<const PoolStagingLease> lease;
   bool bounded = false;
@@ -2474,25 +2512,50 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::CopyPoolBlocks(
       extents.push_back(
           {extent.offset_bytes, extent.offset_bytes, extent.size_bytes});
     }
-  } else {
-    for (int64_t block_id : block_ids) {
-      auto slot_it = lease->slot_by_block.find(block_id);
-      if (slot_it == lease->slot_by_block.end()) {
-        return absl::FailedPreconditionError(absl::StrCat(
-            "pool staging: uuid ", *uuid, " lease on storage ",
-            pool.storage_index, " does not cover block ", block_id));
-      }
-      const int64_t delta = (static_cast<int64_t>(slot_it->second) - block_id) *
-                            pool.block_stride_bytes;
-      ABSL_ASSIGN_OR_RETURN(
-          std::vector<PoolBlockCopyExtent> block_extents,
-          ComputePoolBlockCopyExtents(pool, absl::MakeConstSpan(&block_id, 1)));
-      for (const PoolBlockCopyExtent& extent : block_extents) {
-        extents.push_back({extent.offset_bytes, extent.offset_bytes + delta,
-                           extent.size_bytes});
-      }
+    return extents;
+  }
+  for (int64_t block_id : block_ids) {
+    auto slot_it = lease->slot_by_block.find(block_id);
+    if (slot_it == lease->slot_by_block.end()) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "pool staging: uuid ", *uuid, " lease on storage ",
+          pool.storage_index, " does not cover block ", block_id));
+    }
+    const int64_t delta = (static_cast<int64_t>(slot_it->second) - block_id) *
+                          pool.block_stride_bytes;
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<PoolBlockCopyExtent> block_extents,
+        ComputePoolBlockCopyExtents(pool, absl::MakeConstSpan(&block_id, 1)));
+    for (const PoolBlockCopyExtent& extent : block_extents) {
+      extents.push_back({extent.offset_bytes, extent.offset_bytes + delta,
+                         extent.size_bytes});
     }
   }
+  return extents;
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::CopyPoolBlocks(
+    size_t pool_idx, absl::Span<const int64_t> block_ids,
+    std::optional<size_t> shard_idx, bool device_to_host,
+    std::optional<uint64_t> uuid) {
+  const absl::Time copy_start = absl::Now();
+  EnsureImplicitPools();
+  if (pool_idx >= pools_.size()) {
+    return absl::OutOfRangeError(absl::StrCat(
+        "pool index ", pool_idx, " out of range: ", pools_.size(), " pools"));
+  }
+  const PoolSpec& pool = pools_[pool_idx];
+  if (pool.storage_index >= buffer_holds_.size() ||
+      pool.storage_index >= layers_.size()) {
+    return absl::FailedPreconditionError(
+        "pool storage has no device buffers (host-only manager)");
+  }
+  if (shard_idx.has_value() && *shard_idx >= num_shards_) {
+    return absl::OutOfRangeError("shard index out of range");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(std::vector<HostDeviceExtent> extents,
+                        PoolHostDeviceExtents(pool, block_ids, uuid));
 
   std::vector<raiden::PjRtCopyFuture> shard_futures;
   uint64_t bytes_per_shard = 0;
@@ -2559,6 +2622,101 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::D2hPoolBlocks(
     std::optional<size_t> shard_idx, std::optional<uint64_t> uuid) {
   return CopyPoolBlocks(pool_idx, block_ids, shard_idx,
                         /*device_to_host=*/true, uuid);
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture>
+KVCacheManagerBase::D2hPoolBlocksBatched(absl::Span<const PoolBlockList> pools,
+                                         std::optional<uint64_t> uuid,
+                                         bool merge_adjacent,
+                                         int64_t* num_copies) {
+  const absl::Time copy_start = absl::Now();
+  EnsureImplicitPools();
+  // Storage index -> the copies of every listed pool on that storage.
+  std::map<size_t, std::vector<HostDeviceExtent>> by_storage;
+  for (const PoolBlockList& entry : pools) {
+    if (entry.pool_idx >= pools_.size()) {
+      return absl::OutOfRangeError(absl::StrCat("pool index ", entry.pool_idx,
+                                                " out of range: ",
+                                                pools_.size(), " pools"));
+    }
+    const PoolSpec& pool = pools_[entry.pool_idx];
+    if (pool.storage_index >= buffer_holds_.size() ||
+        pool.storage_index >= layers_.size()) {
+      return absl::FailedPreconditionError(
+          "pool storage has no device buffers (host-only manager)");
+    }
+    ABSL_ASSIGN_OR_RETURN(std::vector<HostDeviceExtent> extents,
+                          PoolHostDeviceExtents(pool, entry.block_ids, uuid));
+    std::vector<HostDeviceExtent>& out = by_storage[pool.storage_index];
+    out.insert(out.end(), extents.begin(), extents.end());
+  }
+
+  std::vector<raiden::PjRtCopyFuture> shard_futures;
+  uint64_t bytes_per_shard = 0;
+  int64_t copies_per_shard = 0;
+  for (auto& [storage_index, extents] : by_storage) {
+    if (merge_adjacent && extents.size() > 1) {
+      std::sort(extents.begin(), extents.end(),
+                [](const HostDeviceExtent& a, const HostDeviceExtent& b) {
+                  return a.device_offset < b.device_offset;
+                });
+      std::vector<HostDeviceExtent> merged;
+      merged.reserve(extents.size());
+      for (const HostDeviceExtent& extent : extents) {
+        if (!merged.empty()) {
+          HostDeviceExtent& last = merged.back();
+          if (last.device_offset + last.size == extent.device_offset &&
+              last.host_offset + last.size == extent.host_offset) {
+            last.size += extent.size;
+            continue;
+          }
+        }
+        merged.push_back(extent);
+      }
+      extents = std::move(merged);
+    }
+    for (const HostDeviceExtent& extent : extents) {
+      if (extent.size > 0) {
+        bytes_per_shard += static_cast<uint64_t>(extent.size);
+      }
+    }
+    copies_per_shard += static_cast<int64_t>(extents.size());
+    for (size_t sh = 0; sh < num_shards_; ++sh) {
+      const auto& shard_hold = buffer_holds_[storage_index].holds[sh];
+      const auto& shard_info = layers_[storage_index].shards[sh];
+      if (shard_info.host_ptr == nullptr) {
+        return absl::FailedPreconditionError("host pointer is null");
+      }
+      std::vector<raiden::D2hCopy> copies;
+      copies.reserve(extents.size());
+      uint8_t* host_base = const_cast<uint8_t*>(shard_info.host_ptr);
+      for (const HostDeviceExtent& extent : extents) {
+        if (extent.host_offset < 0 ||
+            extent.host_offset + extent.size >
+                static_cast<int64_t>(shard_info.host_size)) {
+          return absl::OutOfRangeError(
+              "pool block copy exceeds host buffer size");
+        }
+        if (extent.device_offset + extent.size > shard_info.device_size) {
+          return absl::OutOfRangeError(
+              "pool block copy exceeds device buffer size");
+        }
+        copies.push_back({host_base + extent.host_offset, extent.device_offset,
+                          extent.size});
+      }
+      TF_ASSIGN_OR_RETURN(raiden::PjRtCopyFuture cf,
+                          raiden::IssueD2hShard(shard_hold, copies));
+      shard_futures.push_back(std::move(cf));
+    }
+  }
+  if (num_copies != nullptr) {
+    *num_copies = copies_per_shard;
+  }
+  return JoinAndRecordTelemetry(*this, absl::MakeSpan(shard_futures),
+                                copy_start,
+                                telemetry::metric_names::kD2hTransferTimeMs,
+                                telemetry::metric_names::kD2hBytesTotal,
+                                bytes_per_shard);
 }
 
 absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dPoolBlocks(

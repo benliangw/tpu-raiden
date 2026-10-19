@@ -523,6 +523,114 @@ TEST(HostMemoryAllocatorTest, SharedMemoryMidSequenceSizeChangeFails) {
   shm_unlink(shm_key.c_str());
 }
 
+// Two allocators on one group key stand in for two processes of a group:
+// each process's k-th allocation maps the segment's k-th region.
+TEST(HostMemoryAllocatorTest, GroupSharedAllocatorsMapTheSameRegions) {
+  std::string key = "test_raiden_grp_same_" + std::to_string(getpid());
+  const std::string name =
+      SharedMemoryHostMemoryAllocator::ComposeSegmentName(key, std::nullopt);
+  shm_unlink(name.c_str());
+  auto cleanup = absl::MakeCleanup([&] { shm_unlink(name.c_str()); });
+
+  SharedMemoryHeader schema = {};
+  schema.num_blocks = 8;
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto first,
+      SharedMemoryHostMemoryAllocator::CreateGroupShared(nullptr, key, schema));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto second,
+      SharedMemoryHostMemoryAllocator::CreateGroupShared(nullptr, key, schema));
+
+  // The second process reaches the second region before the first does.
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation a0, first->Allocate(1024));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation b0, second->Allocate(1024));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation b1, second->Allocate(8192));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation a1, first->Allocate(8192));
+
+  std::memset(a0.ptr, 0x5a, 1024);
+  std::memset(b1.ptr, 0x3c, 8192);
+  for (size_t i = 0; i < 1024; ++i) ASSERT_EQ(b0.ptr[i], 0x5a);
+  for (size_t i = 0; i < 8192; ++i) ASSERT_EQ(a1.ptr[i], 0x3c);
+
+  SharedMemoryHeader header = ReadSegmentHeader(key);
+  EXPECT_EQ(header.region_count, 2);
+  EXPECT_EQ(header.region_sizes[0], 4096);
+  EXPECT_EQ(header.region_sizes[1], 8192);
+  EXPECT_EQ(header.total_payload_bytes, 4096 + 8192);
+  EXPECT_EQ(header.reference_count, 2);
+}
+
+TEST(HostMemoryAllocatorTest, GroupSharedDifferentSequenceFails) {
+  std::string key = "test_raiden_grp_seq_" + std::to_string(getpid());
+  const std::string name =
+      SharedMemoryHostMemoryAllocator::ComposeSegmentName(key, std::nullopt);
+  shm_unlink(name.c_str());
+  auto cleanup = absl::MakeCleanup([&] { shm_unlink(name.c_str()); });
+
+  SharedMemoryHeader schema = {};
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto first,
+      SharedMemoryHostMemoryAllocator::CreateGroupShared(nullptr, key, schema));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto second,
+      SharedMemoryHostMemoryAllocator::CreateGroupShared(nullptr, key, schema));
+  TF_ASSERT_OK(first->Allocate(4096).status());
+  EXPECT_EQ(second->Allocate(8192).status().code(),
+            absl::StatusCode::kFailedPrecondition);
+}
+
+TEST(HostMemoryAllocatorTest, GroupSharedRejectsDifferentGeometry) {
+  std::string key = "test_raiden_grp_geo_" + std::to_string(getpid());
+  const std::string name =
+      SharedMemoryHostMemoryAllocator::ComposeSegmentName(key, std::nullopt);
+  shm_unlink(name.c_str());
+  auto cleanup = absl::MakeCleanup([&] { shm_unlink(name.c_str()); });
+
+  SharedMemoryHeader schema = {};
+  schema.num_blocks = 10;
+  SharedMemoryHeader other = schema;
+  other.num_blocks = 11;
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto first,
+      SharedMemoryHostMemoryAllocator::CreateGroupShared(nullptr, key, schema));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto second,
+      SharedMemoryHostMemoryAllocator::CreateGroupShared(nullptr, key, other));
+  TF_ASSERT_OK(first->Allocate(4096).status());
+  EXPECT_EQ(second->Allocate(4096).status().code(),
+            absl::StatusCode::kFailedPrecondition);
+}
+
+// The factory serves the pool's buffers from the group segment and anything
+// after them privately.
+TEST(HostMemoryAllocatorTest, GroupSharedFactoryServesOnlyThePool) {
+  std::string key = "test_raiden_grp_pool_" + std::to_string(getpid());
+  const std::string name =
+      SharedMemoryHostMemoryAllocator::ComposeSegmentName(key, std::nullopt);
+  shm_unlink(name.c_str());
+  auto cleanup = absl::MakeCleanup([&] { shm_unlink(name.c_str()); });
+
+  HostBufferAllocator first = CreateGroupSharedHostMemoryAllocator(
+      nullptr, key, /*num_host_blocks=*/4, /*shared_allocations=*/2);
+  HostBufferAllocator second = CreateGroupSharedHostMemoryAllocator(
+      nullptr, key, /*num_host_blocks=*/4, /*shared_allocations=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation a0, first(4096, nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation a1, first(4096, nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation a2, first(4096, nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation b0, second(4096, nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation b1, second(4096, nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(HostBufferAllocation b2, second(4096, nullptr));
+
+  std::memset(a1.ptr, 0x77, 4096);
+  std::memset(a2.ptr, 0x11, 4096);
+  std::memset(b2.ptr, 0x22, 4096);
+  for (size_t i = 0; i < 4096; ++i) ASSERT_EQ(b1.ptr[i], 0x77);
+  EXPECT_EQ(a2.ptr[0], 0x11);
+  EXPECT_EQ(ReadSegmentHeader(key).region_count, 2);
+  (void)a0;
+  (void)b0;
+}
+
 TEST(HostMemoryAllocatorTest, ScopedShmLockSerializesHolders) {
   const std::string name = "/test_raiden_shm_lock_" + std::to_string(getpid());
 
