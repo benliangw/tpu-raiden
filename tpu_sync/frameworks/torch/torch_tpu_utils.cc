@@ -81,16 +81,23 @@ UnpackedTensor UnpackTorchTensor(const at::Tensor& tensor,
 
   // The base buffer is the storage and may carry different logical dimensions
   // than the tensor's view. Raw transfer slices it by the tensor's logical
-  // major (block) dimension while DMAing the base storage buffer. Accept either
-  // a matching base major dimension or vLLM's raw rank-1 byte storage exposed
-  // as a full rank-2 block-major view: (num_blocks, bytes_per_block).
+  // major (block) dimension while DMAing the base storage buffer. Accept a
+  // matching base major dimension, a major dimension that is a whole multiple
+  // of the base's (each base row split into equal finer rows, so view row
+  // k * m + j is byte range j of base row k), or vLLM's raw rank-1 byte
+  // storage exposed as a full rank-2 block-major view:
+  // (num_blocks, bytes_per_block).
   if (base_ref.dimensions().empty()) {
     throw std::invalid_argument("Tensor base storage buffer has no dimensions");
   }
-  const bool base_major_matches = base_ref.dimensions()[0] == tensor.size(0);
+  const int64_t base_major = base_ref.dimensions()[0];
+  const bool base_major_matches = base_major == tensor.size(0);
+  const bool base_major_divides =
+      base_major > 0 && tensor.size(0) % base_major == 0;
   const bool is_rank1_raw_storage_block_view =
       base_ref.dimensions().size() == 1 && tensor.dim() == 2;
-  if (!base_major_matches && !is_rank1_raw_storage_block_view) {
+  if (!base_major_matches && !base_major_divides &&
+      !is_rank1_raw_storage_block_view) {
     throw std::invalid_argument(
         "Tensor's leading (block) dimension does not match its base storage "
         "buffer; raw transfer requires a layout-preserving full view of the "
