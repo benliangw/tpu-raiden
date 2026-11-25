@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
@@ -61,6 +62,7 @@
 #include "xla/tsl/platform/statusor.h"
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/core/raiden_manager_base.h"
+#include "tpu_sync/core/raw_dma_pacer.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/core/tpu_utils.h"
@@ -402,6 +404,12 @@ raiden::PjRtCopyFuture JoinAndRecordTelemetry(
       });
   return joined_future;
 }
+
+// What a paced pool upload keeps alive until its last piece is done.
+struct PacedPoolH2dHold {
+  std::shared_ptr<const raiden::BufferHoldAndAlias> device;
+  std::shared_ptr<void> host_owner;
+};
 
 }  // namespace
 
@@ -2467,11 +2475,45 @@ std::vector<size_t> KVCacheManagerBase::PoolIndicesWithTag(
   return result;
 }
 
+raiden::RawDmaPacer* KVCacheManagerBase::PoolH2dPacerFromEnv() {
+  static const absl::NoDestructor<absl::StatusOr<raiden::RawDmaPacer*>> pacer(
+      []() -> absl::StatusOr<raiden::RawDmaPacer*> {
+        ABSL_ASSIGN_OR_RETURN(const int64_t window,
+                              raiden::RawDmaPacer::PoolH2dWindowFromEnv());
+        if (window <= 0) {
+          return static_cast<raiden::RawDmaPacer*>(nullptr);
+        }
+        ABSL_ASSIGN_OR_RETURN(raiden::RawDmaPacer * global,
+                              raiden::RawDmaPacer::Global());
+        const raiden::RawDmaPacerOptions options = global->options();
+        LOG(INFO) << "TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES=" << window
+                  << ": pool uploads go through the process RawDmaPacer "
+                     "(window "
+                  << options.max_inflight_bytes << " B, pieces "
+                  << options.chunk_bytes << " B)";
+        return global;
+      }());
+  if (!pacer->ok()) {
+    throw std::invalid_argument(std::string(pacer->status().message()));
+  }
+  return **pacer;
+}
+
+void KVCacheManagerBase::CancelPoolH2ds(
+    const std::shared_ptr<raiden::RawDmaCancellation>& cancellation) {
+  if (pool_h2d_pacer_ != nullptr) {
+    pool_h2d_pacer_->Cancel(cancellation);
+  }
+}
+
 absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::CopyPoolBlocks(
     size_t pool_idx, absl::Span<const int64_t> block_ids,
     std::optional<size_t> shard_idx, bool device_to_host,
-    std::optional<uint64_t> uuid) {
+    std::optional<uint64_t> uuid,
+    std::shared_ptr<raiden::RawDmaCancellation> cancellation) {
   const absl::Time copy_start = absl::Now();
+  raiden::RawDmaPacer* const pacer =
+      device_to_host ? nullptr : pool_h2d_pacer_;
   EnsureImplicitPools();
   if (pool_idx >= pools_.size()) {
     return absl::OutOfRangeError(absl::StrCat(
@@ -2584,6 +2626,48 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::CopyPoolBlocks(
       TF_ASSIGN_OR_RETURN(raiden::PjRtCopyFuture cf,
                           raiden::IssueD2hShard(shard_hold, copies));
       shard_futures.push_back(std::move(cf));
+    } else if (pacer != nullptr &&
+               (pool_h2d_piece_copy_for_test_ || shard_hold.is_common_buffer ||
+                shard_hold.c_hold != nullptr)) {
+      // One pacer copy per extent. The worker thread issues every piece
+      // (never this thread, which may be a PJRT completion callback), and the
+      // window bounds what sits queued on the core ahead of its programs.
+      // The keep-alive holds the device buffer and the mapped host memory's
+      // owner until the last piece is done; on bounded staging the caller's
+      // lease keeps the slots until the future completes.
+      auto handle =
+          std::make_shared<const raiden::BufferHoldAndAlias>(shard_hold);
+      auto keep_alive = std::make_shared<PacedPoolH2dHold>(
+          PacedPoolH2dHold{handle, shard_info.host_owner});
+      std::vector<raiden::RawDmaCopy> copies;
+      copies.reserve(extents.size());
+      for (const HostDeviceExtent& extent : extents) {
+        const uint8_t* src = shard_info.host_ptr + extent.host_offset;
+        const int64_t device_offset = extent.device_offset;
+        raiden::RawDmaIssueFn issue;
+        if (pool_h2d_piece_copy_for_test_) {
+          issue = [copy = pool_h2d_piece_copy_for_test_,
+                   storage = pool.storage_index, sh, src,
+                   device_offset](int64_t offset, int64_t size) {
+            return copy(storage, sh, src + offset, device_offset + offset,
+                        size);
+          };
+        } else {
+          issue = [handle, src, device_offset](int64_t offset, int64_t size) {
+            return handle->CopyRawHostToDevice(src + offset,
+                                               device_offset + offset, size);
+          };
+        }
+        copies.push_back({std::move(issue), extent.size});
+      }
+      xla::Future<> done = pacer->Submit(
+          std::move(copies), std::move(keep_alive),
+          raiden::RawDmaSubmitOptions{.cancellation = cancellation,
+                                      .issue_on_caller = false});
+      shard_futures.push_back(raiden::PjRtCopyFuture(
+          std::move(done),
+          {raiden::BufferHolder{shard_hold.c_hold, shard_hold.common_hold,
+                                /*ext_hold=*/nullptr, /*user_hold=*/nullptr}}));
     } else {
       std::vector<raiden::H2dCopy> copies;
       copies.reserve(extents.size());
@@ -2614,9 +2698,11 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::D2hPoolBlocks(
 
 absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dPoolBlocks(
     size_t pool_idx, absl::Span<const int64_t> block_ids,
-    std::optional<size_t> shard_idx, std::optional<uint64_t> uuid) {
+    std::optional<size_t> shard_idx, std::optional<uint64_t> uuid,
+    std::shared_ptr<raiden::RawDmaCancellation> cancellation) {
   return CopyPoolBlocks(pool_idx, block_ids, shard_idx,
-                        /*device_to_host=*/false, uuid);
+                        /*device_to_host=*/false, uuid,
+                        std::move(cancellation));
 }
 
 bool KVCacheManagerBase::AcceptsPlanlessExplicitPush(uint64_t uuid) const {

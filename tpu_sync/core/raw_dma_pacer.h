@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_CORE_RAW_DMA_PACER_H_
 #define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_CORE_RAW_DMA_PACER_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -43,11 +44,12 @@ namespace raiden {
 // (BufferFromHostBuffer) are also queued as one whole-buffer DMA each and
 // delay kernels the same way.
 //
-// RawDmaPacer covers only tpu_raiden's torch raw transfers, not `.to()`: it
-// splits each copy into pieces of at most `chunk_bytes` and keeps at most
-// `max_inflight_bytes` of them outstanding per process, first-in first-out
-// across callers, so a launch queued behind raw DMA waits for at most one
-// window of data.
+// RawDmaPacer covers tpu_raiden's torch raw transfers, and the pool uploads
+// (KVCacheManagerBase::H2dPoolBlocks) when TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES
+// is positive, not `.to()`: it splits each copy into pieces of at most
+// `chunk_bytes` and keeps at most `max_inflight_bytes` of them outstanding per
+// process, first-in first-out across callers, so a launch queued behind raw
+// DMA waits for at most one window of data.
 struct RawDmaPacerOptions {
   // Upper bound on outstanding raw DMA bytes in this process. A value <= 0
   // disables pacing: every copy is issued at once as one request (the
@@ -68,6 +70,35 @@ using RawDmaIssueFn =
 struct RawDmaCopy {
   RawDmaIssueFn issue;
   int64_t size_bytes = 0;
+};
+
+// Drops the pieces not yet issued of every submission that carries it. Shared
+// by the submissions of one receive, so a failure or an abort stops all of
+// them; see RawDmaSubmitOptions.
+class RawDmaCancellation {
+ public:
+  bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+
+ private:
+  friend class RawDmaPacer;
+  void Set() { cancelled_.store(true, std::memory_order_release); }
+
+  std::atomic<bool> cancelled_{false};
+};
+
+struct RawDmaSubmitOptions {
+  // When set, the submission's pieces not yet issued are dropped once it is
+  // cancelled (RawDmaPacer::Cancel), and a failed piece of any submission
+  // carrying it cancels it. A dropped piece, including one already taken for
+  // issue but not yet handed to the device, counts as finished with a
+  // CancelledError; the returned future still resolves only after every issued
+  // piece has finished, and no piece is issued after it resolves. Null keeps
+  // the plain behaviour: after a failure the remaining pieces are still issued.
+  std::shared_ptr<RawDmaCancellation> cancellation;
+  // False: every piece is issued by the pacer's worker thread, none on the
+  // calling thread, so a submission made from a PJRT completion callback never
+  // calls into the runtime from it.
+  bool issue_on_caller = true;
 };
 
 struct RawDmaPacerStats {
@@ -92,7 +123,18 @@ class RawDmaPacer {
   // (e.g. "16M", "1.5") is an InvalidArgumentError naming the variable.
   // Parsed values are returned as is and mean what they mean in SetOptions():
   // a limit <= 0 disables pacing and chunk_bytes is normalized.
+  // The process has one window, which pool uploads and raw transfers share.
+  // When PoolH2dWindowFromEnv() is positive it supplies each field the raw
+  // variables leave unset: max_inflight_bytes from it, chunk_bytes from
+  // TPU_RAIDEN_POOL_H2D_CHUNK_BYTES (1 MiB when unset or empty). A raw
+  // variable that is set rules its field.
   static absl::StatusOr<RawDmaPacerOptions> OptionsFromEnv();
+
+  // TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES (bytes): when positive, pool
+  // uploads go through Global(). Unset, empty or <= 0 returns 0 (pool uploads
+  // unpaced); a malformed value is an InvalidArgumentError naming the
+  // variable.
+  static absl::StatusOr<int64_t> PoolH2dWindowFromEnv();
 
   explicit RawDmaPacer(RawDmaPacerOptions options = {});
   ~RawDmaPacer();
@@ -109,6 +151,19 @@ class RawDmaPacer {
   // as earlier pieces complete.
   xla::Future<> Submit(std::vector<RawDmaCopy> copies,
                        std::shared_ptr<void> keep_alive = nullptr);
+  // As above, with a cancellation and the issuing thread chosen by `options`.
+  // A submission whose cancellation is already set queues nothing; its future
+  // fails with a CancelledError, set on the worker thread.
+  xla::Future<> Submit(std::vector<RawDmaCopy> copies,
+                       std::shared_ptr<void> keep_alive,
+                       RawDmaSubmitOptions options);
+
+  // Sets `cancellation`. The worker thread then drops the queued pieces of
+  // every submission carrying it and resolves those whose issued pieces have
+  // all finished; nothing is resolved on the calling thread, so it may hold
+  // locks the completion callbacks take. A piece the worker already took is
+  // skipped before its device call.
+  void Cancel(const std::shared_ptr<RawDmaCancellation>& cancellation);
 
   RawDmaPacerOptions options() const;
   // Applies to pieces issued from now on; queued pieces keep their split.
@@ -129,13 +184,29 @@ class RawDmaPacer {
     int64_t size = 0;
   };
 
+  // A finished submission's promise, set outside mu_.
+  struct Resolution {
+    xla::Promise<> promise;
+    absl::Status status;
+    std::shared_ptr<void> keep_alive;
+  };
+
   // True when the front pending piece may be issued now.
   bool CanIssueFrontLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // True when the front pending piece belongs to a cancelled submission.
+  bool FrontCancelledLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   bool WorkerShouldWakeLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Moves every pending piece that fits the window into `out` and accounts
-  // for it as in flight.
+  // for it as in flight. Stops at a piece of a cancelled submission, which
+  // only the worker thread drops.
   void TakeIssuableLocked(std::vector<Piece>& out)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Drops every pending piece of a cancelled submission and collects the
+  // submissions that thereby finished, with those cancelled before they were
+  // queued.
+  void DropCancelledLocked(std::vector<Resolution>& out)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  static void Resolve(std::vector<Resolution>& resolutions);
   // Issues pieces (never under mu_: a future may complete synchronously).
   void Issue(std::vector<Piece>& pieces);
   void OnPieceDone(const std::shared_ptr<Job>& job, int64_t size,
@@ -148,6 +219,12 @@ class RawDmaPacer {
   int64_t inflight_bytes_ ABSL_GUARDED_BY(mu_) = 0;
   int64_t peak_inflight_bytes_ ABSL_GUARDED_BY(mu_) = 0;
   int64_t issued_pieces_ ABSL_GUARDED_BY(mu_) = 0;
+  // Set by Cancel(), by a failed piece of a cancellable submission and by a
+  // submission cancelled before it was queued; the worker thread then drops
+  // the cancelled pieces wherever they are queued and resolves what finished.
+  bool drop_requested_ ABSL_GUARDED_BY(mu_) = false;
+  // Submissions cancelled before they were queued, resolved by the worker.
+  std::vector<Resolution> cancelled_before_queued_ ABSL_GUARDED_BY(mu_);
   bool shutdown_ ABSL_GUARDED_BY(mu_) = false;
   std::thread worker_;
 };

@@ -37,6 +37,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "xla/future.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -45,6 +46,7 @@
 #include "tpu_sync/core/host_memory_allocator.h"
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/core/raiden_manager_base.h"
+#include "tpu_sync/core/raw_dma_pacer.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/kv_cache/backends/backend.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
@@ -698,10 +700,43 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
       std::optional<uint64_t> uuid = std::nullopt);
 
   // Inverse of D2hPoolBlocks: host mirror -> device storage.
+  // With TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES positive, each copy extent
+  // goes through the process's RawDmaPacer (RawDmaPacer::Global(); its window
+  // is resolved in RawDmaPacer::OptionsFromEnv) and the pacer's worker thread
+  // issues it; the returned future completes after the last piece.
+  // `cancellation` then drops the extents not yet issued
+  // (RawDmaSubmitOptions). Otherwise every extent is issued at once on the
+  // calling thread and `cancellation` is ignored.
   absl::StatusOr<raiden::PjRtCopyFuture> H2dPoolBlocks(
       size_t pool_idx, absl::Span<const int64_t> block_ids,
       std::optional<size_t> shard_idx = std::nullopt,
-      std::optional<uint64_t> uuid = std::nullopt);
+      std::optional<uint64_t> uuid = std::nullopt,
+      std::shared_ptr<raiden::RawDmaCancellation> cancellation = nullptr);
+
+  // Drops the paced pool-upload pieces of `cancellation` not yet issued (see
+  // RawDmaPacer::Cancel). A no-op when pool uploads are not paced.
+  void CancelPoolH2ds(
+      const std::shared_ptr<raiden::RawDmaCancellation>& cancellation);
+
+  // Replaces one paced pool-upload piece's device copy, for tests that run
+  // the pool path without a device: (storage index, shard index, host
+  // source, device offset, size) -> completion.
+  using PoolH2dPieceCopyFn = std::function<xla::Future<>(
+      size_t, size_t, const uint8_t*, int64_t, int64_t)>;
+  // Paces pool uploads through `pacer` (null: unpaced) instead of the
+  // environment's choice, issuing each piece through `copy` when it is set.
+  void SetPoolH2dPacerForTest(raiden::RawDmaPacer* pacer,
+                              PoolH2dPieceCopyFn copy = nullptr) {
+    pool_h2d_pacer_ = pacer;
+    pool_h2d_piece_copy_for_test_ = std::move(copy);
+  }
+
+  // The pacer pool uploads go through: RawDmaPacer::Global() when
+  // TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES is positive, else null, in which
+  // case no pacer is created. Read once a process, and the window in force is
+  // logged then. A malformed pool or raw-DMA variable throws
+  // std::invalid_argument, so the manager fails at construction.
+  static raiden::RawDmaPacer* PoolH2dPacerFromEnv();
 
   bool AcceptsPlanlessExplicitPush(uint64_t uuid) const override;
   absl::Status BeginIncomingPush(uint64_t uuid) override;
@@ -974,7 +1009,11 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   absl::StatusOr<raiden::PjRtCopyFuture> CopyPoolBlocks(
       size_t pool_idx, absl::Span<const int64_t> block_ids,
       std::optional<size_t> shard_idx, bool device_to_host,
-      std::optional<uint64_t> uuid);
+      std::optional<uint64_t> uuid,
+      std::shared_ptr<raiden::RawDmaCancellation> cancellation = nullptr);
+
+  raiden::RawDmaPacer* pool_h2d_pacer_ = PoolH2dPacerFromEnv();
+  PoolH2dPieceCopyFn pool_h2d_piece_copy_for_test_;
 
   // ---- Bounded pool staging ----
   // One storage's staging arena. Unbounded storages keep the full mirror and

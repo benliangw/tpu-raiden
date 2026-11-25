@@ -30,6 +30,7 @@
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "tpu_sync/core/raw_dma_pacer.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/transfer_session.h"
@@ -71,6 +72,9 @@ class ReshardReceiveSession
     return done_;
   }
 
+  // Ends the receive. A failure or an abort also drops the paced pool-upload
+  // pieces not yet issued; the receive becomes done only after the pieces
+  // already issued have finished.
   void Finish(const absl::Status& status = absl::OkStatus()) override;
 
   absl::Status GetStatus() const override {
@@ -188,6 +192,11 @@ class ReshardReceiveSession
   // block ids (the flat chip_block_ids list concatenates all groups).
   absl::flat_hash_map<size_t, std::vector<int64_t>> pool_dst_block_ids_
       ABSL_GUARDED_BY(mu_);
+  // Shared by every pool upload of this receive when uploads are paced
+  // (KVCacheManagerBase::H2dPoolBlocks): a failed piece or a failed Finish
+  // drops all of their pieces not yet issued.
+  const std::shared_ptr<raiden::RawDmaCancellation> h2d_cancellation_ =
+      std::make_shared<raiden::RawDmaCancellation>();
 };
 
 }  // namespace tpu_raiden

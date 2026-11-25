@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,8 @@
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "xla/future.h"
 
 namespace raiden {
@@ -52,13 +55,15 @@ class FakeDma {
     int copy_id;
     int64_t offset;
     int64_t size;
+    std::thread::id thread;
   };
 
   RawDmaIssueFn Issuer(int copy_id) {
     return [this, copy_id](int64_t offset, int64_t size) {
       auto [promise, future] = xla::MakePromise();
       absl::MutexLock lock(mu_);
-      issued_.push_back(Issued{copy_id, offset, size});
+      issued_.push_back(
+          Issued{copy_id, offset, size, std::this_thread::get_id()});
       promises_.emplace_back(std::move(promise));
       outstanding_ += size;
       max_outstanding_ = std::max(max_outstanding_, outstanding_);
@@ -115,12 +120,18 @@ class FakeDma {
   int64_t max_outstanding_ ABSL_GUARDED_BY(mu_) = 0;
 };
 
-// Drives every piece to completion, one at a time, in issue order.
-void DrainInOrder(FakeDma& dma, size_t total_pieces) {
-  for (size_t i = 0; i < total_pieces; ++i) {
+// Drives pieces `first` to `total_pieces - 1` (in issue order) to
+// completion, one at a time.
+void DrainFrom(FakeDma& dma, size_t first, size_t total_pieces) {
+  for (size_t i = first; i < total_pieces; ++i) {
     dma.WaitIssued(i + 1);
     dma.CompleteNext();
   }
+}
+
+// Drives every piece to completion, one at a time, in issue order.
+void DrainInOrder(FakeDma& dma, size_t total_pieces) {
+  DrainFrom(dma, 0, total_pieces);
 }
 
 TEST(RawDmaPacerTest, SplitsCopiesAndBoundsBytesInFlight) {
@@ -272,8 +283,172 @@ TEST(RawDmaPacerTest, NormalizesChunkToFourKiBMultiples) {
             RawDmaPacerOptions{}.chunk_bytes);
 }
 
+// Gives the pacer's worker thread time to act on what it was just handed;
+// used only where the test checks that nothing more was issued.
+void LetWorkerRun() { absl::SleepFor(absl::Milliseconds(50)); }
+
+std::vector<int> CopyIds(FakeDma& dma) {
+  std::vector<int> ids;
+  for (const FakeDma::Issued& piece : dma.issued()) {
+    ids.push_back(piece.copy_id);
+  }
+  return ids;
+}
+
+TEST(RawDmaPacerTest, CancelDropsQueuedPiecesAndResolvesAfterInFlight) {
+  RawDmaPacer pacer(
+      {.max_inflight_bytes = 16 * kKiB, .chunk_bytes = 16 * kKiB});
+  FakeDma dma;
+  auto cancellation = std::make_shared<RawDmaCancellation>();
+  xla::Future<> cancelled = pacer.Submit({{dma.Issuer(1), 64 * kKiB}}, nullptr,
+                                         {.cancellation = cancellation});
+  xla::Future<> plain = pacer.Submit({{dma.Issuer(2), 32 * kKiB}});
+  dma.WaitIssued(1);
+
+  pacer.Cancel(cancellation);
+  EXPECT_TRUE(cancellation->cancelled());
+  LetWorkerRun();
+  // The piece on the wire holds the cancelled submission open.
+  EXPECT_FALSE(cancelled.IsReady());
+  EXPECT_THAT(CopyIds(dma), ::testing::ElementsAre(1));
+
+  dma.CompleteNext();
+  EXPECT_THAT(cancelled.Await(), StatusIs(absl::StatusCode::kCancelled));
+  // The other submission is untouched and goes next.
+  DrainFrom(dma, 1, 3);
+  ABSL_EXPECT_OK(plain.Await());
+  EXPECT_THAT(CopyIds(dma), ::testing::ElementsAre(1, 2, 2));
+  EXPECT_EQ(pacer.stats().inflight_bytes, 0);
+  EXPECT_EQ(pacer.stats().pending_pieces, 0);
+}
+
+TEST(RawDmaPacerTest, FailedPieceCancelsEverySubmissionSharingItsCancellation) {
+  RawDmaPacer pacer(
+      {.max_inflight_bytes = 16 * kKiB, .chunk_bytes = 16 * kKiB});
+  FakeDma dma;
+  auto cancellation = std::make_shared<RawDmaCancellation>();
+  xla::Future<> first = pacer.Submit({{dma.Issuer(1), 32 * kKiB}}, nullptr,
+                                     {.cancellation = cancellation});
+  xla::Future<> second = pacer.Submit({{dma.Issuer(2), 32 * kKiB}}, nullptr,
+                                      {.cancellation = cancellation});
+  xla::Future<> plain = pacer.Submit({{dma.Issuer(3), 16 * kKiB}});
+  dma.WaitIssued(1);
+
+  dma.CompleteNext(absl::InternalError("dma failed"));
+  EXPECT_THAT(first.Await(), StatusIs(absl::StatusCode::kInternal,
+                                      HasSubstr("dma failed")));
+  EXPECT_THAT(second.Await(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_TRUE(cancellation->cancelled());
+  DrainFrom(dma, 1, 2);
+  ABSL_EXPECT_OK(plain.Await());
+  EXPECT_THAT(CopyIds(dma), ::testing::ElementsAre(1, 3));
+}
+
+// An issue function that holds the calling thread (the pacer's worker) in
+// its device call until released.
+class BlockingIssue {
+ public:
+  RawDmaIssueFn Fn() {
+    return [this](int64_t /*offset*/, int64_t /*size*/) {
+      absl::MutexLock lock(mu_);
+      entered_ = true;
+      mu_.Await(absl::Condition(&released_));
+      return xla::Future<>(absl::OkStatus());
+    };
+  }
+  void WaitEntered() {
+    absl::MutexLock lock(mu_);
+    mu_.Await(absl::Condition(&entered_));
+  }
+  void Release() {
+    absl::MutexLock lock(mu_);
+    released_ = true;
+  }
+
+ private:
+  absl::Mutex mu_;
+  bool entered_ ABSL_GUARDED_BY(mu_) = false;
+  bool released_ ABSL_GUARDED_BY(mu_) = false;
+};
+
+TEST(RawDmaPacerTest, SubmissionAfterCancelQueuesNothingAndFailsOnTheWorker) {
+  RawDmaPacer pacer(
+      {.max_inflight_bytes = 64 * kKiB, .chunk_bytes = 16 * kKiB});
+  BlockingIssue blocker;
+  xla::Future<> held = pacer.Submit({{blocker.Fn(), 16 * kKiB}}, nullptr,
+                                    {.issue_on_caller = false});
+  blocker.WaitEntered();
+
+  FakeDma dma;
+  auto cancellation = std::make_shared<RawDmaCancellation>();
+  pacer.Cancel(cancellation);
+  xla::Future<> late = pacer.Submit({{dma.Issuer(1), 16 * kKiB}}, nullptr,
+                                    {.cancellation = cancellation});
+  // The worker is held, so nothing has set the future yet, and nothing was
+  // queued.
+  EXPECT_FALSE(late.IsReady());
+  EXPECT_EQ(pacer.stats().pending_pieces, 0);
+  absl::Mutex mu;
+  std::optional<std::thread::id> set_on;
+  late.OnReady([&](absl::Status status) {
+    EXPECT_EQ(status.code(), absl::StatusCode::kCancelled);
+    absl::MutexLock lock(mu);
+    set_on = std::this_thread::get_id();
+  });
+
+  blocker.Release();
+  ABSL_EXPECT_OK(held.Await());
+  EXPECT_THAT(late.Await(), StatusIs(absl::StatusCode::kCancelled));
+  {
+    absl::MutexLock lock(mu);
+    auto set = [&]() ABSL_SHARED_LOCKS_REQUIRED(mu) {
+      return set_on.has_value();
+    };
+    mu.Await(absl::Condition(&set));
+    EXPECT_NE(*set_on, std::this_thread::get_id());
+  }
+  EXPECT_TRUE(dma.issued().empty());
+}
+
+TEST(RawDmaPacerTest, CancelledPieceAlreadyTakenSkipsTheDeviceCall) {
+  RawDmaPacer pacer(
+      {.max_inflight_bytes = 64 * kKiB, .chunk_bytes = 16 * kKiB});
+  BlockingIssue blocker;
+  FakeDma dma;
+  auto cancellation = std::make_shared<RawDmaCancellation>();
+  // The worker takes both pieces in one batch and is held in the first one's
+  // device call.
+  xla::Future<> done =
+      pacer.Submit({{blocker.Fn(), 16 * kKiB}, {dma.Issuer(2), 16 * kKiB}},
+                   nullptr,
+                   {.cancellation = cancellation, .issue_on_caller = false});
+  blocker.WaitEntered();
+  EXPECT_EQ(pacer.stats().pending_pieces, 0);
+
+  pacer.Cancel(cancellation);
+  blocker.Release();
+  EXPECT_THAT(done.Await(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_TRUE(dma.issued().empty());
+  EXPECT_EQ(pacer.stats().inflight_bytes, 0);
+}
+
+TEST(RawDmaPacerTest, WorkerThreadIssuesWhenTheCallerMayNot) {
+  RawDmaPacer pacer(
+      {.max_inflight_bytes = 64 * kKiB, .chunk_bytes = 16 * kKiB});
+  FakeDma dma;
+  xla::Future<> done = pacer.Submit({{dma.Issuer(1), 48 * kKiB}}, nullptr,
+                                    {.issue_on_caller = false});
+  DrainInOrder(dma, 3);
+  ABSL_EXPECT_OK(done.Await());
+  for (const FakeDma::Issued& piece : dma.issued()) {
+    EXPECT_NE(piece.thread, std::this_thread::get_id());
+  }
+}
+
 constexpr char kMaxInflightBytesEnv[] = "TPU_RAIDEN_RAW_DMA_MAX_INFLIGHT_BYTES";
 constexpr char kChunkBytesEnv[] = "TPU_RAIDEN_RAW_DMA_CHUNK_BYTES";
+constexpr char kPoolH2dWindowEnv[] = "TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES";
+constexpr char kPoolH2dChunkEnv[] = "TPU_RAIDEN_POOL_H2D_CHUNK_BYTES";
 
 // Sets environment variable `name` to `value` (unsets it for nullptr) for the
 // lifetime of the object, then restores its previous value.
@@ -357,6 +532,65 @@ TEST(RawDmaPacerTest, OptionsFromEnvRejectsMalformedValues) {
                            HasSubstr(absl::StrCat(name, "=\"", value, "\""))));
     }
   }
+}
+
+TEST(RawDmaPacerTest, PoolH2dWindowFromEnvIsZeroUnlessPositive) {
+  for (const char* value : {static_cast<const char*>(nullptr), "", "0", "-5"}) {
+    ScopedEnv window(kPoolH2dWindowEnv, value);
+    EXPECT_THAT(RawDmaPacer::PoolH2dWindowFromEnv(), IsOkAndHolds(0));
+  }
+  ScopedEnv window(kPoolH2dWindowEnv, "2097152");
+  EXPECT_THAT(RawDmaPacer::PoolH2dWindowFromEnv(), IsOkAndHolds(2 * kMiB));
+}
+
+// Each field is resolved on its own: a raw-DMA variable that is set rules,
+// else the pool variable when pool pacing is on, else the default.
+TEST(RawDmaPacerTest, PoolH2dVariablesFillWhatTheRawVariablesLeaveUnset) {
+  struct Case {
+    const char* raw_window;
+    const char* raw_chunk;
+    const char* pool_window;
+    const char* pool_chunk;
+    int64_t want_window;
+    int64_t want_chunk;
+  };
+  for (const Case& c : std::vector<Case>{
+           {nullptr, nullptr, "2097152", nullptr, 2 * kMiB, 1 * kMiB},
+           {nullptr, nullptr, "2097152", "524288", 2 * kMiB, 512 * kKiB},
+           {"8388608", nullptr, "2097152", nullptr, 8 * kMiB, 1 * kMiB},
+           {nullptr, "4194304", "2097152", "524288", 2 * kMiB, 4 * kMiB},
+           {"0", nullptr, "2097152", nullptr, 0, 1 * kMiB},
+           {nullptr, nullptr, nullptr, "524288", 64 * kMiB, 16 * kMiB},
+           {nullptr, nullptr, "0", "524288", 64 * kMiB, 16 * kMiB},
+       }) {
+    ScopedEnv raw_window(kMaxInflightBytesEnv, c.raw_window);
+    ScopedEnv raw_chunk(kChunkBytesEnv, c.raw_chunk);
+    ScopedEnv pool_window(kPoolH2dWindowEnv, c.pool_window);
+    ScopedEnv pool_chunk(kPoolH2dChunkEnv, c.pool_chunk);
+    EXPECT_THAT(RawDmaPacer::OptionsFromEnv(),
+                IsOkAndHolds(OptionsAre(c.want_window, c.want_chunk)))
+        << "raw " << (c.raw_window ? c.raw_window : "-") << "/"
+        << (c.raw_chunk ? c.raw_chunk : "-") << " pool "
+        << (c.pool_window ? c.pool_window : "-") << "/"
+        << (c.pool_chunk ? c.pool_chunk : "-");
+  }
+}
+
+TEST(RawDmaPacerTest, PoolH2dVariablesRejectMalformedValues) {
+  {
+    ScopedEnv window(kPoolH2dWindowEnv, "2M");
+    EXPECT_THAT(
+        RawDmaPacer::PoolH2dWindowFromEnv(),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES=\"2M\"")));
+    EXPECT_THAT(RawDmaPacer::OptionsFromEnv(),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  ScopedEnv window(kPoolH2dWindowEnv, "2097152");
+  ScopedEnv chunk(kPoolH2dChunkEnv, "1M");
+  EXPECT_THAT(RawDmaPacer::OptionsFromEnv(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("TPU_RAIDEN_POOL_H2D_CHUNK_BYTES=\"1M\"")));
 }
 
 }  // namespace

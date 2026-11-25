@@ -467,8 +467,18 @@ void ReshardReceiveSession::FinishLocked(const absl::Status& status) {
 }
 
 void ReshardReceiveSession::Finish(const absl::Status& status) {
-  absl::MutexLock lock(mu_);
-  FinishLocked(status);
+  {
+    absl::MutexLock lock(mu_);
+    FinishLocked(status);
+  }
+  // A successful finish comes after every upload completed, so only a
+  // failure or an abort has paced pieces left to drop. The pacer drops them
+  // on its own thread; their pools then finish through FinishPoolH2d, and
+  // in_flight_ keeps the receive (and its staging) open until the pieces
+  // already issued are done. Callers may hold the manager's mutex here.
+  if (!status.ok()) {
+    base_->CancelPoolH2ds(h2d_cancellation_);
+  }
 }
 
 absl::Status ReshardReceiveSession::AwaitForDone() {
@@ -621,8 +631,10 @@ void ReshardReceiveSession::ExecuteEligiblePoolH2ds(
         continue;
       }
     }
-    auto future_or = base_->H2dPoolBlocks(pool_idx, dst_chip_block_ids,
-                                          /*shard_idx=*/std::nullopt, uuid_);
+    auto future_or =
+        base_->H2dPoolBlocks(pool_idx, dst_chip_block_ids,
+                             /*shard_idx=*/std::nullopt, uuid_,
+                             h2d_cancellation_);
     if (!future_or.ok()) {
       FinishPoolH2d(manager, pool_idx, future_or.status());
       EndRecvOp();

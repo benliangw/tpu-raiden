@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -37,12 +38,14 @@ namespace {
 
 constexpr int64_t kPieceAlignment = 4096;
 
-// Returns the byte count in environment variable `name`, or `default_bytes`
-// when the variable is unset or empty.
-absl::StatusOr<int64_t> BytesFromEnv(const char* name, int64_t default_bytes) {
+constexpr int64_t kPoolH2dDefaultChunkBytes = int64_t{1} << 20;
+
+// Returns the byte count in environment variable `name`, or nullopt when the
+// variable is unset or empty.
+absl::StatusOr<std::optional<int64_t>> OptionalBytesFromEnv(const char* name) {
   const char* value = std::getenv(name);
   if (value == nullptr || value[0] == '\0') {
-    return default_bytes;
+    return std::nullopt;
   }
   int64_t parsed = 0;
   if (!absl::SimpleAtoi(value, &parsed)) {
@@ -50,6 +53,14 @@ absl::StatusOr<int64_t> BytesFromEnv(const char* name, int64_t default_bytes) {
         absl::StrCat(name, "=\"", value, "\" is not an integer byte count"));
   }
   return parsed;
+}
+
+// Returns the byte count in environment variable `name`, or `default_bytes`
+// when the variable is unset or empty.
+absl::StatusOr<int64_t> BytesFromEnv(const char* name, int64_t default_bytes) {
+  ABSL_ASSIGN_OR_RETURN(const std::optional<int64_t> parsed,
+                        OptionalBytesFromEnv(name));
+  return parsed.value_or(default_bytes);
 }
 
 }  // namespace
@@ -63,6 +74,7 @@ struct RawDmaPacer::Job {
   absl::Status status;
   std::optional<xla::Promise<>> promise;
   std::shared_ptr<void> keep_alive;
+  std::shared_ptr<RawDmaCancellation> cancellation;
 };
 
 absl::StatusOr<RawDmaPacer*> RawDmaPacer::Global() {
@@ -78,13 +90,33 @@ absl::StatusOr<RawDmaPacer*> RawDmaPacer::Global() {
 
 absl::StatusOr<RawDmaPacerOptions> RawDmaPacer::OptionsFromEnv() {
   RawDmaPacerOptions options;
-  ABSL_ASSIGN_OR_RETURN(options.max_inflight_bytes,
-                        BytesFromEnv("TPU_RAIDEN_RAW_DMA_MAX_INFLIGHT_BYTES",
-                                     options.max_inflight_bytes));
   ABSL_ASSIGN_OR_RETURN(
-      options.chunk_bytes,
-      BytesFromEnv("TPU_RAIDEN_RAW_DMA_CHUNK_BYTES", options.chunk_bytes));
+      const std::optional<int64_t> raw_window,
+      OptionalBytesFromEnv("TPU_RAIDEN_RAW_DMA_MAX_INFLIGHT_BYTES"));
+  ABSL_ASSIGN_OR_RETURN(const std::optional<int64_t> raw_chunk,
+                        OptionalBytesFromEnv("TPU_RAIDEN_RAW_DMA_CHUNK_BYTES"));
+  ABSL_ASSIGN_OR_RETURN(const int64_t pool_window, PoolH2dWindowFromEnv());
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t pool_chunk,
+      BytesFromEnv("TPU_RAIDEN_POOL_H2D_CHUNK_BYTES", kPoolH2dDefaultChunkBytes));
+  if (pool_window > 0) {
+    options.max_inflight_bytes = pool_window;
+    options.chunk_bytes = pool_chunk;
+  }
+  if (raw_window.has_value()) {
+    options.max_inflight_bytes = *raw_window;
+  }
+  if (raw_chunk.has_value()) {
+    options.chunk_bytes = *raw_chunk;
+  }
   return options;
+}
+
+absl::StatusOr<int64_t> RawDmaPacer::PoolH2dWindowFromEnv() {
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t window,
+      BytesFromEnv("TPU_RAIDEN_POOL_H2D_MAX_INFLIGHT_BYTES", 0));
+  return std::max<int64_t>(window, 0);
 }
 
 RawDmaPacerOptions RawDmaPacer::Normalize(RawDmaPacerOptions options) {
@@ -120,6 +152,11 @@ RawDmaPacer::~RawDmaPacer() {
       }
     }
     pending_.clear();
+    for (Resolution& resolution : cancelled_before_queued_) {
+      to_resolve.emplace_back(std::move(resolution.promise), resolution.status);
+      to_release.push_back(std::move(resolution.keep_alive));
+    }
+    cancelled_before_queued_.clear();
   }
   worker_.join();
   for (auto& [promise, status] : to_resolve) {
@@ -132,6 +169,13 @@ RawDmaPacer::~RawDmaPacer() {
 
 xla::Future<> RawDmaPacer::Submit(std::vector<RawDmaCopy> copies,
                                   std::shared_ptr<void> keep_alive) {
+  return Submit(std::move(copies), std::move(keep_alive),
+                RawDmaSubmitOptions{});
+}
+
+xla::Future<> RawDmaPacer::Submit(std::vector<RawDmaCopy> copies,
+                                  std::shared_ptr<void> keep_alive,
+                                  RawDmaSubmitOptions submit_options) {
   // Only copies with bytes become pieces (at least one each), so a
   // submission without bytes has nothing to issue or wait for.
   if (absl::c_none_of(
@@ -141,10 +185,22 @@ xla::Future<> RawDmaPacer::Submit(std::vector<RawDmaCopy> copies,
   auto [promise, future] = xla::MakePromise();
   auto job = std::make_shared<Job>();
   job->issue.reserve(copies.size());
+  job->cancellation = std::move(submit_options.cancellation);
   std::vector<Piece> batch;
   int64_t pieces = 0;
   {
     absl::MutexLock lock(mu_);
+    if (job->cancellation != nullptr && job->cancellation->cancelled()) {
+      // Nothing is queued; the worker sets the future, as it does for every
+      // submission a cancellation finishes.
+      cancelled_before_queued_.push_back(Resolution{
+          std::move(promise),
+          absl::CancelledError(
+              "RawDmaPacer: submission cancelled before it was queued"),
+          std::move(keep_alive)});
+      drop_requested_ = true;
+      return std::move(future);
+    }
     const bool paced = options_.max_inflight_bytes > 0;
     for (size_t i = 0; i < copies.size(); ++i) {
       const int64_t size = copies[i].size_bytes;
@@ -163,10 +219,22 @@ xla::Future<> RawDmaPacer::Submit(std::vector<RawDmaCopy> copies,
     job->remaining = pieces;
     job->promise.emplace(std::move(promise));
     job->keep_alive = std::move(keep_alive);
-    TakeIssuableLocked(batch);
+    if (submit_options.issue_on_caller) {
+      TakeIssuableLocked(batch);
+    }
   }
   Issue(batch);
   return std::move(future);
+}
+
+void RawDmaPacer::Cancel(
+    const std::shared_ptr<RawDmaCancellation>& cancellation) {
+  if (cancellation == nullptr) {
+    return;
+  }
+  cancellation->Set();
+  absl::MutexLock lock(mu_);
+  drop_requested_ = true;
 }
 
 RawDmaPacerOptions RawDmaPacer::options() const {
@@ -201,12 +269,21 @@ bool RawDmaPacer::CanIssueFrontLocked() const {
   return inflight_bytes_ + pending_.front().size <= options_.max_inflight_bytes;
 }
 
+bool RawDmaPacer::FrontCancelledLocked() const {
+  if (pending_.empty()) {
+    return false;
+  }
+  const Job& job = *pending_.front().job;
+  return job.cancellation != nullptr && job.cancellation->cancelled();
+}
+
 bool RawDmaPacer::WorkerShouldWakeLocked() const {
-  return shutdown_ || CanIssueFrontLocked();
+  return shutdown_ || drop_requested_ || FrontCancelledLocked() ||
+         CanIssueFrontLocked();
 }
 
 void RawDmaPacer::TakeIssuableLocked(std::vector<Piece>& out) {
-  while (CanIssueFrontLocked()) {
+  while (!FrontCancelledLocked() && CanIssueFrontLocked()) {
     Piece piece = std::move(pending_.front());
     pending_.pop_front();
     inflight_bytes_ += piece.size;
@@ -216,8 +293,54 @@ void RawDmaPacer::TakeIssuableLocked(std::vector<Piece>& out) {
   }
 }
 
+void RawDmaPacer::DropCancelledLocked(std::vector<Resolution>& out) {
+  drop_requested_ = false;
+  for (Resolution& resolution : cancelled_before_queued_) {
+    out.push_back(std::move(resolution));
+  }
+  cancelled_before_queued_.clear();
+  std::deque<Piece> kept;
+  for (Piece& piece : pending_) {
+    Job& job = *piece.job;
+    if (job.cancellation == nullptr || !job.cancellation->cancelled()) {
+      kept.push_back(std::move(piece));
+      continue;
+    }
+    if (job.status.ok()) {
+      job.status = absl::CancelledError(
+          "RawDmaPacer: submission cancelled; piece not issued");
+    }
+    if (--job.remaining == 0 && job.promise.has_value()) {
+      out.push_back(Resolution{std::move(*job.promise), job.status,
+                               std::move(job.keep_alive)});
+      job.promise.reset();
+    }
+  }
+  pending_.swap(kept);
+}
+
+void RawDmaPacer::Resolve(std::vector<Resolution>& resolutions) {
+  for (Resolution& resolution : resolutions) {
+    if (resolution.status.ok()) {
+      resolution.promise.Set();
+    } else {
+      resolution.promise.Set(resolution.status);
+    }
+  }
+  resolutions.clear();
+}
+
 void RawDmaPacer::Issue(std::vector<Piece>& pieces) {
   for (Piece& piece : pieces) {
+    // A cancellation that arrived after the piece was taken: it never reaches
+    // the device and finishes like a dropped piece.
+    if (piece.job->cancellation != nullptr &&
+        piece.job->cancellation->cancelled()) {
+      OnPieceDone(piece.job, piece.size,
+                  absl::CancelledError(
+                      "RawDmaPacer: submission cancelled; piece not issued"));
+      continue;
+    }
     const RawDmaIssueFn& issue = piece.job->issue[piece.copy_index];
     xla::Future<> done = issue
                              ? issue(piece.offset, piece.size)
@@ -251,6 +374,14 @@ void RawDmaPacer::OnPieceDone(const std::shared_ptr<Job>& job, int64_t size,
     if (!status.ok() && job->status.ok()) {
       job->status = status;
     }
+    // A failed piece of a cancellable submission cancels it, and with it every
+    // submission sharing the cancellation; the worker drops their queued
+    // pieces.
+    if (!status.ok() && job->cancellation != nullptr &&
+        !job->cancellation->cancelled()) {
+      job->cancellation->Set();
+      drop_requested_ = true;
+    }
     if (--job->remaining == 0 && job->promise.has_value()) {
       promise = std::move(job->promise);
       job->promise.reset();
@@ -269,6 +400,7 @@ void RawDmaPacer::OnPieceDone(const std::shared_ptr<Job>& job, int64_t size,
 
 void RawDmaPacer::WorkerLoop() {
   std::vector<Piece> batch;
+  std::vector<Resolution> dropped;
   while (true) {
     {
       absl::MutexLock lock(mu_);
@@ -276,9 +408,13 @@ void RawDmaPacer::WorkerLoop() {
       if (shutdown_) {
         return;
       }
+      if (drop_requested_ || FrontCancelledLocked()) {
+        DropCancelledLocked(dropped);
+      }
       TakeIssuableLocked(batch);
     }
     Issue(batch);
+    Resolve(dropped);
   }
 }
 
