@@ -411,6 +411,36 @@ struct PacedPoolH2dHold {
   std::shared_ptr<void> host_owner;
 };
 
+// Transfer benches only: TPU_RAIDEN_BENCH_SKIP_POOL_COPIES=d2h, h2d or all
+// completes those pool copies at once without touching the device, after the
+// staging lease and extent checks, so the wire and the host staging can be
+// timed alone. Read once a process; unset, every copy is issued.
+struct PoolCopySkip {
+  bool d2h = false;
+  bool h2d = false;
+};
+
+const PoolCopySkip& PoolCopySkipFromEnv() {
+  static const absl::NoDestructor<PoolCopySkip> skip([] {
+    PoolCopySkip s;
+    const char* value = std::getenv("TPU_RAIDEN_BENCH_SKIP_POOL_COPIES");
+    if (value == nullptr) return s;
+    const absl::string_view v(value);
+    s.d2h = v == "d2h" || v == "all";
+    s.h2d = v == "h2d" || v == "all";
+    if (s.d2h || s.h2d) {
+      LOG(WARNING) << "TPU_RAIDEN_BENCH_SKIP_POOL_COPIES=" << v
+                   << ": pool copies (d2h=" << s.d2h << ", h2d=" << s.h2d
+                   << ") complete without a device copy";
+    } else if (!v.empty()) {
+      LOG(WARNING) << "TPU_RAIDEN_BENCH_SKIP_POOL_COPIES=" << v
+                   << " is not d2h, h2d or all; every copy is issued";
+    }
+    return s;
+  }());
+  return *skip;
+}
+
 }  // namespace
 
 KVCacheManagerBase::KVCacheManagerBase(
@@ -2594,6 +2624,8 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::CopyPoolBlocks(
       bytes_per_shard += static_cast<uint64_t>(extent.size);
     }
   }
+  const PoolCopySkip& skip = PoolCopySkipFromEnv();
+  const bool skip_copy = device_to_host ? skip.d2h : skip.h2d;
   for (size_t sh = 0; sh < num_shards_; ++sh) {
     if (shard_idx.has_value() && sh != *shard_idx) {
       continue;
@@ -2614,6 +2646,11 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::CopyPoolBlocks(
         return absl::OutOfRangeError(
             "pool block copy exceeds device buffer size");
       }
+    }
+    if (skip_copy) {
+      shard_futures.push_back(
+          raiden::PjRtCopyFuture(xla::Future<>(absl::OkStatus()), {}));
+      continue;
     }
     if (device_to_host) {
       std::vector<raiden::D2hCopy> copies;
