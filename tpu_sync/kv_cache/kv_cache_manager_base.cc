@@ -45,6 +45,7 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -761,6 +762,7 @@ void KVCacheManagerBase::InitShardLocalRanks() {
 }
 
 KVCacheManagerBase::~KVCacheManagerBase() {
+  StopPoolStagingThread();
   StopTransportServer();
   if (is_shared_memory_mapped()) {
     absl::Status status = UnmapSharedMemory();
@@ -1997,8 +1999,33 @@ absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
 // slot * stride + pool.base_offset instead of the full-shadow identity
 // storage_host + block * stride + base_offset.
 
+namespace {
+
+// A positive number from environment variable `name`, `fallback` when unset.
+absl::StatusOr<double> PositiveFromEnv(const char* name, double fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') {
+    return fallback;
+  }
+  double parsed = 0;
+  if (!absl::SimpleAtod(value, &parsed) || !(parsed > 0)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(name, "=", value, " is not a positive number"));
+  }
+  return parsed;
+}
+
+}  // namespace
+
 absl::Status KVCacheManagerBase::ConfigurePoolStaging(
     const std::vector<PoolSpec>& pools, int64_t staging_leases) {
+  ABSL_ASSIGN_OR_RETURN(
+      const double wait_floor_ms,
+      PositiveFromEnv("RAIDEN_POOL_STAGING_WAIT_FLOOR_MS", 10000.0));
+  ABSL_ASSIGN_OR_RETURN(
+      const double drain_bytes_per_s,
+      PositiveFromEnv("RAIDEN_POOL_STAGING_DRAIN_BYTES_PER_S",
+                      128.0 * 1024 * 1024));
   struct StorageAgg {
     bool seen = false;
     bool device_backed = false;
@@ -2089,16 +2116,38 @@ absl::Status KVCacheManagerBase::ConfigurePoolStaging(
       full_bytes += static_cast<size_t>(agg.extent_end) * num_shards_;
     }
   }
+  int64_t page_bytes = 0;
+  for (const PoolStagingStorage& st : staging) {
+    if (st.bounded) page_bytes += st.stride_bytes;
+  }
   {
     absl::MutexLock l(staging_mu_);
+    for (size_t s = 0; s < pool_staging_.size(); ++s) {
+      std::vector<std::shared_ptr<PoolStagingWaiter>> queued(
+          pool_staging_[s].waiters.begin(), pool_staging_[s].waiters.end());
+      for (const auto& waiter : queued) {
+        ResolvePoolStagingWaiterLocked(
+            s, waiter,
+            absl::FailedPreconditionError(absl::StrCat(
+                "pool staging: uuid ", waiter->uuid,
+                " stopped waiting: the pool table was replaced")));
+      }
+    }
     pool_staging_ = std::move(staging);
     pool_staging_leases_ = staging_leases;
+    pool_staging_page_bytes_ = page_bytes;
+    pool_staging_wait_floor_ = absl::Milliseconds(wait_floor_ms);
+    pool_staging_drain_bytes_per_s_ = drain_bytes_per_s;
+    pool_staging_drain_measured_ = false;
   }
   LOG(INFO) << "KVCacheManagerBase: pool host staging configured: leases="
             << staging_leases << " bounded_storages=" << bounded_storages
             << " (" << bounded_bytes
             << " B) full_mirror_storages=" << full_storages << " ("
-            << full_bytes << " B)";
+            << full_bytes << " B) lease wait: floor " << wait_floor_ms
+            << " ms + " << kPoolStagingWaitSlack << " x bytes ahead at "
+            << static_cast<int64_t>(drain_bytes_per_s)
+            << " B/s until measured, " << page_bytes << " B a slot";
   return absl::OkStatus();
 }
 
@@ -2121,80 +2170,394 @@ KVCacheManagerBase::PoolStagingLeaseSnapshot(size_t storage_idx,
   return it == leases.end() ? nullptr : it->second;
 }
 
-absl::Status KVCacheManagerBase::AcquirePoolStagingLease(
-    uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids,
-    absl::Duration timeout) {
-  absl::MutexLock l(staging_mu_);
-  if (storage_idx >= pool_staging_.size() ||
-      !pool_staging_[storage_idx].bounded) {
-    return absl::OkStatus();
-  }
-  PoolStagingStorage& st = pool_staging_[storage_idx];
+absl::StatusOr<std::vector<int64_t>>
+KVCacheManagerBase::PoolStagingMissingLocked(
+    uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids) {
+  const PoolStagingStorage& st = pool_staging_[storage_idx];
   // New ids only (idempotent per uuid; multiple pools on one storage share
   // the page lease).
+  auto it = st.leases.find(uuid);
+  const PoolStagingLease* cur =
+      it == st.leases.end() ? nullptr : it->second.get();
   std::vector<int64_t> missing;
-  {
-    auto it = st.leases.find(uuid);
-    const PoolStagingLease* cur =
-        it == st.leases.end() ? nullptr : it->second.get();
-    absl::flat_hash_set<int64_t> seen;
-    for (int64_t block_id : block_ids) {
-      if (block_id < 0) {
-        return absl::InvalidArgumentError("block id must be non-negative");
-      }
-      if (cur != nullptr && cur->slot_by_block.contains(block_id)) continue;
-      if (seen.insert(block_id).second) missing.push_back(block_id);
+  absl::flat_hash_set<int64_t> seen;
+  for (int64_t block_id : block_ids) {
+    if (block_id < 0) {
+      return absl::InvalidArgumentError("block id must be non-negative");
     }
+    if (cur != nullptr && cur->slot_by_block.contains(block_id)) continue;
+    if (seen.insert(block_id).second) missing.push_back(block_id);
   }
-  if (missing.empty()) {
-    return absl::OkStatus();
-  }
-  if (static_cast<int64_t>(missing.size()) > st.num_slots) {
+  const int64_t held = cur == nullptr ? 0 : cur->slots.size();
+  if (!missing.empty() &&
+      held + static_cast<int64_t>(missing.size()) > st.num_slots) {
     return absl::ResourceExhaustedError(absl::StrCat(
         "pool staging: uuid ", uuid, " needs ", missing.size(),
-        " slots on storage ", storage_idx, " but the arena holds only ",
-        st.num_slots, " (leases=", pool_staging_leases_,
-        " x blocks_per_lease=", st.blocks_per_lease, ")"));
+        " slots on storage ", storage_idx,
+        held > 0 ? absl::StrCat(" on top of the ", held, " it holds") : "",
+        " but the arena holds only ", st.num_slots, " (leases=",
+        pool_staging_leases_, " x blocks_per_lease=", st.blocks_per_lease,
+        "): the lease is larger than the whole staging pool and can never "
+        "fit"));
   }
-  const absl::Time deadline = absl::Now() + timeout;
-  while (st.free_slots.size() < missing.size()) {
-    if (staging_cv_.WaitWithDeadline(&staging_mu_, deadline)) {
-      return absl::ResourceExhaustedError(absl::StrCat(
-          "pool staging: uuid ", uuid, " waited ",
-          absl::FormatDuration(timeout), " for ", missing.size(),
-          " slots on storage ", storage_idx, " (free=", st.free_slots.size(),
-          " of ", st.num_slots, ", active leases=", st.leases.size(), ")"));
+  return missing;
+}
+
+bool KVCacheManagerBase::GrantPoolStagingLocked(
+    PoolStagingStorage& st, uint64_t uuid, absl::Span<const int64_t> missing) {
+  auto it = st.leases.find(uuid);
+  const PoolStagingLease* cur =
+      it == st.leases.end() ? nullptr : it->second.get();
+  std::vector<int64_t> ids;
+  ids.reserve(missing.size());
+  for (int64_t block_id : missing) {
+    if (cur == nullptr || !cur->slot_by_block.contains(block_id)) {
+      ids.push_back(block_id);
     }
   }
-  auto lease = std::make_shared<PoolStagingLease>();
-  if (auto it = st.leases.find(uuid); it != st.leases.end()) {
-    *lease = *it->second;  // copy-on-write: readers hold the old snapshot
+  if (st.free_slots.size() < ids.size()) {
+    return false;
   }
-  for (int64_t block_id : missing) {
+  auto lease = std::make_shared<PoolStagingLease>();
+  if (cur != nullptr) {
+    *lease = *cur;  // copy-on-write: readers hold the old snapshot
+  } else {
+    lease->granted_at = absl::Now();
+  }
+  for (int64_t block_id : ids) {
     const int32_t slot = st.free_slots.back();
     st.free_slots.pop_back();
     lease->slot_by_block[block_id] = slot;
     lease->slots.push_back(slot);
   }
   st.leases[uuid] = std::move(lease);
-  return absl::OkStatus();
+  return true;
 }
 
-void KVCacheManagerBase::ReleasePoolStagingLeases(uint64_t uuid) {
+absl::Duration KVCacheManagerBase::PoolStagingWaitBudgetLocked(
+    const PoolStagingStorage& st, int64_t queued_slots_ahead) const {
+  const int64_t held =
+      st.num_slots - static_cast<int64_t>(st.free_slots.size());
+  const double bytes_ahead = static_cast<double>(held + queued_slots_ahead) *
+                             static_cast<double>(pool_staging_page_bytes_);
+  return pool_staging_wait_floor_ +
+         absl::Seconds(kPoolStagingWaitSlack * bytes_ahead /
+                       pool_staging_drain_bytes_per_s_);
+}
+
+absl::StatusOr<std::shared_ptr<KVCacheManagerBase::PoolStagingWaiter>>
+KVCacheManagerBase::GrantOrQueuePoolStaging(
+    uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids,
+    absl::Duration max_wait, PoolStagingWaitFn* on_done) {
+  if (storage_idx >= pool_staging_.size() ||
+      !pool_staging_[storage_idx].bounded) {
+    return nullptr;
+  }
+  PoolStagingStorage& st = pool_staging_[storage_idx];
+  ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> missing,
+                        PoolStagingMissingLocked(uuid, storage_idx, block_ids));
+  if (missing.empty()) {
+    return nullptr;
+  }
+  // A uuid growing a lease it already holds is part of an active lease: the
+  // requests queued here wait for it to drain, so it cannot wait behind them.
+  const bool grows = st.leases.contains(uuid);
+  if ((grows || st.waiters.empty()) &&
+      GrantPoolStagingLocked(st, uuid, missing)) {
+    return nullptr;
+  }
+  auto waiter = std::make_shared<PoolStagingWaiter>();
+  waiter->uuid = uuid;
+  waiter->missing = std::move(missing);
+  waiter->queued_at = absl::Now();
+  if (on_done != nullptr) {
+    waiter->on_done = std::move(*on_done);
+  }
+  int64_t queued_slots_ahead = 0;
+  if (!grows) {
+    for (const auto& ahead : st.waiters) {
+      queued_slots_ahead += static_cast<int64_t>(ahead->missing.size());
+    }
+  }
+  waiter->deadline =
+      waiter->queued_at +
+      std::min(PoolStagingWaitBudgetLocked(st, queued_slots_ahead), max_wait);
+  if (grows) {
+    st.waiters.push_front(waiter);
+  } else {
+    st.waiters.push_back(waiter);
+  }
+  return waiter;
+}
+
+void KVCacheManagerBase::SettlePoolStagingWaiterLocked(
+    PoolStagingWaiter& waiter, absl::Status outcome) {
+  waiter.resolved = true;
+  waiter.outcome = outcome;
+  if (waiter.on_done) {
+    staging_ready_.emplace_back(std::move(waiter.on_done), std::move(outcome));
+    waiter.on_done = nullptr;
+  }
+  staging_cv_.SignalAll();
+}
+
+void KVCacheManagerBase::ServePoolStagingQueueLocked(size_t storage_idx) {
+  PoolStagingStorage& st = pool_staging_[storage_idx];
+  while (!st.waiters.empty()) {
+    std::shared_ptr<PoolStagingWaiter> head = st.waiters.front();
+    if (!GrantPoolStagingLocked(st, head->uuid, head->missing)) {
+      break;
+    }
+    st.waiters.pop_front();
+    SettlePoolStagingWaiterLocked(*head, absl::OkStatus());
+  }
+}
+
+void KVCacheManagerBase::ResolvePoolStagingWaiterLocked(
+    size_t storage_idx, const std::shared_ptr<PoolStagingWaiter>& waiter,
+    absl::Status outcome) {
+  auto& waiters = pool_staging_[storage_idx].waiters;
+  auto it = std::find(waiters.begin(), waiters.end(), waiter);
+  if (it == waiters.end()) {
+    return;
+  }
+  waiters.erase(it);
+  SettlePoolStagingWaiterLocked(*waiter, std::move(outcome));
+  ServePoolStagingQueueLocked(storage_idx);
+}
+
+void KVCacheManagerBase::CancelPoolStagingWaitsLocked(uint64_t uuid) {
+  for (size_t s = 0; s < pool_staging_.size(); ++s) {
+    std::vector<std::shared_ptr<PoolStagingWaiter>> cancelled;
+    for (const auto& waiter : pool_staging_[s].waiters) {
+      if (waiter->uuid == uuid) cancelled.push_back(waiter);
+    }
+    for (const auto& waiter : cancelled) {
+      ResolvePoolStagingWaiterLocked(
+          s, waiter,
+          absl::CancelledError(absl::StrCat(
+              "pool staging: uuid ", uuid, " stopped waiting for ",
+              waiter->missing.size(), " slots on storage ", s)));
+    }
+  }
+}
+
+absl::Status KVCacheManagerBase::PoolStagingWaitExpired(
+    size_t storage_idx, const PoolStagingStorage& st,
+    const PoolStagingWaiter& waiter) const {
+  int64_t queued_ahead = 0;
+  for (const auto& ahead : st.waiters) {
+    if (ahead.get() == &waiter) break;
+    ++queued_ahead;
+  }
+  return absl::ResourceExhaustedError(absl::StrCat(
+      "pool staging: uuid ", waiter.uuid, " waited ",
+      absl::FormatDuration(absl::Now() - waiter.queued_at), " for ",
+      waiter.missing.size(), " slots on storage ", storage_idx,
+      " (free=", st.free_slots.size(), " of ", st.num_slots,
+      ", active leases=", st.leases.size(), ", queued ahead=", queued_ahead,
+      "): the leases ahead did not drain within its budget of ",
+      absl::FormatDuration(waiter.deadline - waiter.queued_at),
+      " (floor ", absl::FormatDuration(pool_staging_wait_floor_), " + ",
+      kPoolStagingWaitSlack, " x bytes ahead at ",
+      static_cast<int64_t>(pool_staging_drain_bytes_per_s_), " B/s, ",
+      pool_staging_page_bytes_, " B a slot)"));
+}
+
+absl::Status KVCacheManagerBase::AcquirePoolStagingLease(
+    uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids,
+    absl::Duration max_wait) {
   absl::MutexLock l(staging_mu_);
-  bool released = false;
-  for (PoolStagingStorage& st : pool_staging_) {
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<PoolStagingWaiter> waiter,
+                        GrantOrQueuePoolStaging(uuid, storage_idx, block_ids,
+                                                max_wait, /*on_done=*/nullptr));
+  if (waiter == nullptr) {
+    return absl::OkStatus();
+  }
+  while (!waiter->resolved) {
+    if (staging_cv_.WaitWithDeadline(&staging_mu_, waiter->deadline) &&
+        !waiter->resolved) {
+      ResolvePoolStagingWaiterLocked(
+          storage_idx, waiter,
+          PoolStagingWaitExpired(storage_idx, pool_staging_[storage_idx],
+                                 *waiter));
+    }
+  }
+  return waiter->outcome;
+}
+
+absl::StatusOr<bool> KVCacheManagerBase::AcquireOrQueuePoolStagingLease(
+    uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids,
+    PoolStagingWaitFn on_done) {
+  // A callback that does not queue is destroyed after staging_mu_ is
+  // released (`on_done` outlives the lock): it may own the last reference to
+  // the caller's session.
+  PoolStagingWaitFn refused;
+  absl::MutexLock l(staging_mu_);
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<PoolStagingWaiter> waiter,
+                        GrantOrQueuePoolStaging(uuid, storage_idx, block_ids,
+                                                absl::InfiniteDuration(),
+                                                &on_done));
+  if (waiter == nullptr) {
+    return true;
+  }
+  if (staging_thread_stop_) {
+    auto& waiters = pool_staging_[storage_idx].waiters;
+    waiters.erase(std::find(waiters.begin(), waiters.end(), waiter));
+    refused = std::move(waiter->on_done);
+    return absl::CancelledError(absl::StrCat(
+        "pool staging: uuid ", uuid, " cannot queue on storage ", storage_idx,
+        ": the manager is shutting down"));
+  }
+  if (!staging_thread_.joinable()) {
+    staging_thread_ = std::thread([this]() { PoolStagingLoop(); });
+  }
+  // The staging thread re-reads the earliest deadline.
+  staging_cv_.SignalAll();
+  return false;
+}
+
+void KVCacheManagerBase::CancelPoolStagingWaits(uint64_t uuid) {
+  absl::MutexLock l(staging_mu_);
+  CancelPoolStagingWaitsLocked(uuid);
+}
+
+void KVCacheManagerBase::ReleasePoolStagingLeases(uint64_t uuid,
+                                                  bool drained) {
+  absl::MutexLock l(staging_mu_);
+  CancelPoolStagingWaitsLocked(uuid);
+  const absl::Time now = absl::Now();
+  double bytes = 0;
+  absl::Time first_grant = absl::InfiniteFuture();
+  std::vector<size_t> released;
+  for (size_t s = 0; s < pool_staging_.size(); ++s) {
+    PoolStagingStorage& st = pool_staging_[s];
     if (!st.bounded) continue;
     auto it = st.leases.find(uuid);
     if (it == st.leases.end()) continue;
+    bytes += static_cast<double>(it->second->slots.size()) *
+             static_cast<double>(st.stride_bytes);
+    first_grant = std::min(first_grant, it->second->granted_at);
     for (int32_t slot : it->second->slots) {
       st.free_slots.push_back(slot);
     }
     st.leases.erase(it);
-    released = true;
+    released.push_back(s);
   }
-  if (released) {
+  if (released.empty()) {
+    return;
+  }
+  if (drained && bytes > 0) {
+    // A lease held under a millisecond says nothing about the drain rate.
+    const double held_s = absl::ToDoubleSeconds(now - first_grant);
+    if (held_s >= 1e-3) {
+      constexpr double kWeight = 0.25;
+      const double sample = bytes / held_s;
+      pool_staging_drain_bytes_per_s_ =
+          pool_staging_drain_measured_
+              ? (1 - kWeight) * pool_staging_drain_bytes_per_s_ +
+                    kWeight * sample
+              : sample;
+      pool_staging_drain_measured_ = true;
+    }
+  }
+  for (size_t s : released) {
+    ServePoolStagingQueueLocked(s);
+  }
+  staging_cv_.SignalAll();
+}
+
+absl::Duration KVCacheManagerBase::PoolStagingWaitBudget(
+    size_t storage_idx) const {
+  absl::MutexLock l(staging_mu_);
+  if (storage_idx >= pool_staging_.size() ||
+      !pool_staging_[storage_idx].bounded) {
+    return absl::ZeroDuration();
+  }
+  const PoolStagingStorage& st = pool_staging_[storage_idx];
+  int64_t queued_slots = 0;
+  for (const auto& waiter : st.waiters) {
+    queued_slots += static_cast<int64_t>(waiter->missing.size());
+  }
+  return PoolStagingWaitBudgetLocked(st, queued_slots);
+}
+
+double KVCacheManagerBase::pool_staging_drain_bytes_per_s() const {
+  absl::MutexLock l(staging_mu_);
+  return pool_staging_drain_bytes_per_s_;
+}
+
+void KVCacheManagerBase::SetPoolStagingWaitForTest(absl::Duration floor,
+                                                   double drain_bytes_per_s) {
+  absl::MutexLock l(staging_mu_);
+  pool_staging_wait_floor_ = floor;
+  pool_staging_drain_bytes_per_s_ = drain_bytes_per_s;
+  pool_staging_drain_measured_ = false;
+}
+
+void KVCacheManagerBase::PoolStagingLoop() {
+  while (true) {
+    std::vector<std::pair<PoolStagingWaitFn, absl::Status>> ready;
+    {
+      absl::MutexLock l(staging_mu_);
+      while (true) {
+        // Blocking requests end their own waits; this ends the others'.
+        const absl::Time now = absl::Now();
+        absl::Time next = absl::InfiniteFuture();
+        for (size_t s = 0; s < pool_staging_.size(); ++s) {
+          std::vector<std::shared_ptr<PoolStagingWaiter>> expired;
+          for (const auto& waiter : pool_staging_[s].waiters) {
+            if (!waiter->on_done) continue;
+            if (waiter->deadline <= now) {
+              expired.push_back(waiter);
+            } else {
+              next = std::min(next, waiter->deadline);
+            }
+          }
+          for (const auto& waiter : expired) {
+            ResolvePoolStagingWaiterLocked(
+                s, waiter,
+                PoolStagingWaitExpired(s, pool_staging_[s], *waiter));
+          }
+        }
+        if (!staging_ready_.empty()) {
+          ready.swap(staging_ready_);
+          break;
+        }
+        if (staging_thread_stop_) {
+          return;
+        }
+        staging_cv_.WaitWithDeadline(&staging_mu_, next);
+      }
+    }
+    for (auto& [on_done, outcome] : ready) {
+      std::move(on_done)(std::move(outcome));
+    }
+  }
+}
+
+void KVCacheManagerBase::StopPoolStagingThread() {
+  std::thread thread;
+  {
+    absl::MutexLock l(staging_mu_);
+    for (size_t s = 0; s < pool_staging_.size(); ++s) {
+      std::vector<std::shared_ptr<PoolStagingWaiter>> queued(
+          pool_staging_[s].waiters.begin(), pool_staging_[s].waiters.end());
+      for (const auto& waiter : queued) {
+        ResolvePoolStagingWaiterLocked(
+            s, waiter,
+            absl::CancelledError(absl::StrCat(
+                "pool staging: uuid ", waiter->uuid,
+                " stopped waiting: the manager is shutting down")));
+      }
+    }
+    staging_thread_stop_ = true;
     staging_cv_.SignalAll();
+    thread = std::move(staging_thread_);
+  }
+  // The loop runs the callbacks settled above before it exits.
+  if (thread.joinable()) {
+    thread.join();
   }
 }
 

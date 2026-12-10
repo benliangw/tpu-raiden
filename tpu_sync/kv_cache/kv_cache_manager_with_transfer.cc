@@ -1264,13 +1264,32 @@ absl::Status StagingBlockAllocator::AcquirePoolStagingLease(
   if (base_ == nullptr) {
     return absl::FailedPreconditionError("KVCacheManagerBase is null");
   }
-  return base_->AcquirePoolStagingLease(uuid, storage_index, device_block_ids,
-                                        base_->pool_staging_lease_timeout());
+  return base_->AcquirePoolStagingLease(
+      uuid, storage_index, device_block_ids,
+      kv_cache::KVCacheManagerBase::kPoolStagingMaxBlockingWait);
 }
 
-void StagingBlockAllocator::ReleasePoolStagingLeases(uint64_t uuid) {
+absl::StatusOr<bool> StagingBlockAllocator::AcquireOrQueuePoolStagingLease(
+    uint64_t uuid, size_t storage_index,
+    absl::Span<const int64_t> device_block_ids,
+    kv_cache::KVCacheManagerBase::PoolStagingWaitFn on_done) {
+  if (base_ == nullptr) {
+    return absl::FailedPreconditionError("KVCacheManagerBase is null");
+  }
+  return base_->AcquireOrQueuePoolStagingLease(
+      uuid, storage_index, device_block_ids, std::move(on_done));
+}
+
+void StagingBlockAllocator::CancelPoolStagingWaits(uint64_t uuid) {
   if (base_ != nullptr) {
-    base_->ReleasePoolStagingLeases(uuid);
+    base_->CancelPoolStagingWaits(uuid);
+  }
+}
+
+void StagingBlockAllocator::ReleasePoolStagingLeases(uint64_t uuid,
+                                                     bool drained) {
+  if (base_ != nullptr) {
+    base_->ReleasePoolStagingLeases(uuid, drained);
   }
 }
 

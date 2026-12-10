@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -85,8 +86,11 @@ class ReshardSendSession
   uint64_t uuid() const { return uuid_; }
   std::chrono::steady_clock::time_point deadline() const { return deadline_; }
 
-  // Leases host staging per pool, issues D2H copies for each pool in |plan_|,
-  // and chains async H2H peer pushes upon D2H completion.
+  // Leases host staging per storage, issues D2H copies for each pool in
+  // |plan_|, and chains async H2H peer pushes upon D2H completion. A lease
+  // that does not fit yet queues and the send resumes when it is granted:
+  // OK then means the send was accepted, and its outcome is reported like a
+  // push's (GetStatus once Done).
   absl::Status ExecutePush(KVCacheManagerWithTransfer& manager,
                            absl::Span<const int64_t> src_block_ids);
 
@@ -110,6 +114,12 @@ class ReshardSendSession
   // releases staging resources once all scheduled pushes settle.
   void RecordPushCompletion(KVCacheManagerWithTransfer& manager,
                             const absl::Status& status);
+  // Leases lease_plan_[next_lease..] in order, then stages the pools; ends
+  // the operation ExecutePush opened, or hands it to a queued lease request.
+  absl::Status LeaseThenStage(KVCacheManagerWithTransfer& manager,
+                              size_t next_lease);
+  // Issues each staged pool's D2H copy and chains its pushes.
+  absl::Status StagePools(KVCacheManagerWithTransfer& manager);
   void StartPoolPush(KVCacheManagerWithTransfer& manager, size_t pool_idx);
   void EndOp();
   void SettleLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
@@ -122,6 +132,11 @@ class ReshardSendSession
   const int parallelism_ = 8;
   const std::chrono::steady_clock::time_point deadline_;
   const ::tpu_sync::rpc::StartTransferRequest plan_;
+  // Written by ExecutePush before any lease is requested, read-only after:
+  // each pool with bytes to send and its source pages, and each storage to
+  // lease (ascending) with the union of its pools' pages.
+  std::vector<std::pair<size_t, std::vector<int64_t>>> staged_pools_;
+  std::vector<std::pair<size_t, std::vector<int64_t>>> lease_plan_;
 
   mutable absl::Mutex mu_;
   int remaining_pool_peer_pushes_ ABSL_GUARDED_BY(mu_) = 0;
@@ -135,6 +150,8 @@ class ReshardSendSession
   // last push ends.
   KVCacheManagerWithTransfer* manager_ ABSL_GUARDED_BY(mu_) = nullptr;
   bool leases_released_ ABSL_GUARDED_BY(mu_) = false;
+  // Set when the last scheduled push completed without error.
+  bool done_pushing_ ABSL_GUARDED_BY(mu_) = false;
   bool plan_unregistered_ ABSL_GUARDED_BY(mu_) = false;
 };
 

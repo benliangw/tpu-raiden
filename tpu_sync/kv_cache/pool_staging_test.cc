@@ -21,12 +21,16 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "xla/tsl/platform/statusor.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
@@ -39,6 +43,7 @@ namespace kv_cache {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 class StagingTestManager : public KVCacheManagerBase {
  public:
@@ -518,6 +523,335 @@ TEST(PoolStagingTest, PoolHostBaseAddrs) {
   TF_ASSERT_OK_AND_ASSIGN(tpu_sync::rpc::PoolHostAddrsProto addrs,
                           bounded.PoolHostBaseAddrs(/*uuid=*/1, 0));
   EXPECT_TRUE(addrs.host_base_addrs().empty());
+}
+
+
+// ---- Arrival-order lease queue ---------------------------------------------
+
+// A pool of kQueueBlocks pages with an arena of `leases` x kMaxRequestPages
+// slots, the shape of a producer whose hint is one maximum-length request
+// (TPU_RAIDEN_POOL_STAGING_LEASES x max_request_fa_pages).
+constexpr int64_t kQueueStride = 64;
+constexpr int64_t kMaxRequestPages = 4096;
+constexpr int64_t kQueueBlocks = 4 * kMaxRequestPages;
+
+void RegisterQueuePool(StagingTestManager& manager, int64_t leases) {
+  manager.SetDeviceBacked(0, kQueueStride * kQueueBlocks);
+  ABSL_ASSERT_OK(manager.RegisterPools(
+      {DensePool("fa", 0, 0, kQueueStride, kQueueBlocks, kMaxRequestPages)},
+      leases));
+  ASSERT_TRUE(manager.PoolStorageStagingBounded(0));
+  ASSERT_EQ(manager.PoolStagingSummary()[0].num_slots,
+            leases * kMaxRequestPages);
+}
+
+// `count` page ids starting at `first`.
+std::vector<int64_t> Pages(int64_t first, int64_t count) {
+  std::vector<int64_t> ids(count);
+  for (int64_t i = 0; i < count; ++i) ids[i] = first + i;
+  return ids;
+}
+
+int64_t FreeSlots(StagingTestManager& manager) {
+  return manager.PoolStagingSummary()[0].free_slots;
+}
+
+// Collects the verdicts of queued requests, in the order they arrive.
+class Verdicts {
+ public:
+  KVCacheManagerBase::PoolStagingWaitFn For(int tag) {
+    return [this, tag](absl::Status status) {
+      absl::MutexLock lock(mu_);
+      got_.emplace_back(tag, std::move(status));
+    };
+  }
+  // False if fewer than `n` verdicts arrived within 10 s.
+  bool WaitFor(size_t n) {
+    absl::MutexLock lock(mu_);
+    auto enough = [this, n]() ABSL_SHARED_LOCKS_REQUIRED(mu_) {
+      return got_.size() >= n;
+    };
+    return mu_.AwaitWithTimeout(absl::Condition(&enough), absl::Seconds(10));
+  }
+  std::vector<std::pair<int, absl::Status>> got() {
+    absl::MutexLock lock(mu_);
+    return got_;
+  }
+
+ private:
+  absl::Mutex mu_;
+  std::vector<std::pair<int, absl::Status>> got_ ABSL_GUARDED_BY(mu_);
+};
+
+// Two maximum-length leases on a 4,096-slot arena: the second does not fail,
+// it queues until the first drains and then lands; a third, blocking, lands
+// after the second.
+TEST(PoolStagingQueueTest, TwoMaxLengthLeasesOnA4096SlotPoolBothLand) {
+  Verdicts verdicts;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1, kQueueStride,
+                             /*host_blocks=*/1);
+  RegisterQueuePool(manager, /*leases=*/1);
+  manager.SetPoolStagingWaitForTest(absl::Seconds(5), 1e9);
+
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      /*uuid=*/1, 0, Pages(0, kMaxRequestPages), absl::Seconds(1)));
+  EXPECT_EQ(FreeSlots(manager), 0);
+
+  absl::StatusOr<bool> held = manager.AcquireOrQueuePoolStagingLease(
+      /*uuid=*/2, 0, Pages(kMaxRequestPages, kMaxRequestPages),
+      verdicts.For(2));
+  ABSL_ASSERT_OK(held);
+  EXPECT_FALSE(*held);
+  absl::Status third = absl::UnknownError("not run");
+  std::thread blocking([&]() {
+    third = manager.AcquirePoolStagingLease(
+        /*uuid=*/3, 0, Pages(2 * kMaxRequestPages, kMaxRequestPages),
+        absl::Seconds(5));
+  });
+
+  // Held well past a moment: nothing is granted while the first drains.
+  absl::SleepFor(absl::Milliseconds(200));
+  EXPECT_TRUE(verdicts.got().empty());
+  EXPECT_EQ(FreeSlots(manager), 0);
+
+  manager.ReleasePoolStagingLeases(1, /*drained=*/true);
+  ASSERT_TRUE(verdicts.WaitFor(1));
+  ABSL_EXPECT_OK(verdicts.got()[0].second);
+  EXPECT_EQ(FreeSlots(manager), 0);  // the second's lease is the whole arena
+
+  manager.ReleasePoolStagingLeases(2, /*drained=*/true);
+  blocking.join();
+  ABSL_EXPECT_OK(third);
+  manager.ReleasePoolStagingLeases(3);
+  EXPECT_EQ(FreeSlots(manager), kMaxRequestPages);
+}
+
+// The cell's 990k-token requests (3,875 slots on a PP8 producer rank) on two
+// leases of a maximum-length request: two land at once, a third queues and
+// lands once one releases.
+TEST(PoolStagingQueueTest, NineHundredNinetyKTokenRequestsOnTwoLeases) {
+  constexpr int64_t kPages = 3875;
+  Verdicts verdicts;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1, kQueueStride,
+                             /*host_blocks=*/1);
+  RegisterQueuePool(manager, /*leases=*/2);
+  manager.SetPoolStagingWaitForTest(absl::Seconds(5), 1e9);
+
+  for (uint64_t uuid : {1, 2}) {
+    absl::StatusOr<bool> held = manager.AcquireOrQueuePoolStagingLease(
+        uuid, 0, Pages((uuid - 1) * kPages, kPages), verdicts.For(uuid));
+    ABSL_ASSERT_OK(held);
+    EXPECT_TRUE(*held);
+  }
+  EXPECT_EQ(FreeSlots(manager), 2 * kMaxRequestPages - 2 * kPages);
+  absl::StatusOr<bool> held = manager.AcquireOrQueuePoolStagingLease(
+      /*uuid=*/3, 0, Pages(2 * kPages, kPages), verdicts.For(3));
+  ABSL_ASSERT_OK(held);
+  EXPECT_FALSE(*held);
+
+  manager.ReleasePoolStagingLeases(1, /*drained=*/true);
+  ASSERT_TRUE(verdicts.WaitFor(1));
+  ASSERT_EQ(verdicts.got().size(), 1u);
+  EXPECT_EQ(verdicts.got()[0].first, 3);
+  ABSL_EXPECT_OK(verdicts.got()[0].second);
+  EXPECT_EQ(FreeSlots(manager), 2 * kMaxRequestPages - 2 * kPages);
+  manager.ReleasePoolStagingLeases(2);
+  manager.ReleasePoolStagingLeases(3);
+  EXPECT_EQ(FreeSlots(manager), 2 * kMaxRequestPages);
+}
+
+// A lease larger than the whole arena, or than what is left of it for a
+// uuid growing its lease, fails at once and says so, on both entry points.
+TEST(PoolStagingQueueTest, LeaseLargerThanThePoolFailsAtOnceByName) {
+  Verdicts verdicts;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1, kQueueStride,
+                             /*host_blocks=*/1);
+  RegisterQueuePool(manager, /*leases=*/1);
+  manager.SetPoolStagingWaitForTest(absl::Seconds(5), 1e9);
+
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(manager.AcquirePoolStagingLease(
+                  /*uuid=*/1, 0, Pages(0, kMaxRequestPages + 1),
+                  absl::Seconds(5)),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("larger than the whole staging pool")));
+  EXPECT_THAT(manager.AcquireOrQueuePoolStagingLease(
+                  /*uuid=*/2, 0, Pages(0, kMaxRequestPages + 1),
+                  verdicts.For(2)),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("larger than the whole staging pool")));
+
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+      /*uuid=*/3, 0, Pages(0, 4000), absl::Seconds(1)));
+  EXPECT_THAT(manager.AcquirePoolStagingLease(
+                  /*uuid=*/3, 0, Pages(4000, 97), absl::Seconds(5)),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("on top of the 4000 it holds")));
+  EXPECT_LT(absl::Now() - start, absl::Seconds(1));
+  EXPECT_TRUE(verdicts.got().empty());
+  EXPECT_EQ(FreeSlots(manager), kMaxRequestPages - 4000);
+}
+
+// Requests are served in arrival order: one that would fit waits behind an
+// earlier one that does not. A uuid growing a lease it holds goes first.
+TEST(PoolStagingQueueTest, RequestsAreServedInArrivalOrder) {
+  Verdicts verdicts;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1, kQueueStride,
+                             /*host_blocks=*/1);
+  RegisterQueuePool(manager, /*leases=*/1);
+  manager.SetPoolStagingWaitForTest(absl::Seconds(5), 1e9);
+
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(/*uuid=*/1, 0, Pages(0, 3000),
+                                                 absl::Seconds(1)));
+  absl::StatusOr<bool> big = manager.AcquireOrQueuePoolStagingLease(
+      /*uuid=*/2, 0, Pages(3000, 2000), verdicts.For(2));
+  ABSL_ASSERT_OK(big);
+  EXPECT_FALSE(*big);
+  // 1,096 slots are free, but the 2,000-slot request came first.
+  absl::StatusOr<bool> small = manager.AcquireOrQueuePoolStagingLease(
+      /*uuid=*/3, 0, Pages(5000, 500), verdicts.For(3));
+  ABSL_ASSERT_OK(small);
+  EXPECT_FALSE(*small);
+  // The holder of 3,000 slots grows by 500 ahead of both.
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(/*uuid=*/1, 0,
+                                                 Pages(3000, 500),
+                                                 absl::Seconds(1)));
+  EXPECT_EQ(FreeSlots(manager), kMaxRequestPages - 3500);
+  absl::SleepFor(absl::Milliseconds(50));
+  EXPECT_TRUE(verdicts.got().empty());
+
+  manager.ReleasePoolStagingLeases(1);
+  ASSERT_TRUE(verdicts.WaitFor(2));
+  const auto got = verdicts.got();
+  EXPECT_EQ(got[0].first, 2);
+  EXPECT_EQ(got[1].first, 3);
+  ABSL_EXPECT_OK(got[0].second);
+  ABSL_EXPECT_OK(got[1].second);
+  EXPECT_EQ(FreeSlots(manager), kMaxRequestPages - 2500);
+}
+
+// The wait is priced from the bytes ahead: floor + slack x (slots held and
+// queued) x (bytes of one page over every bounded storage) / drain rate.
+TEST(PoolStagingQueueTest, WaitBudgetIsPricedFromTheBytesAhead) {
+  Verdicts verdicts;
+  StagingTestManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/kQueueStride,
+                             /*host_blocks=*/1);
+  manager.SetDeviceBacked(0, 64 * 64);
+  manager.SetDeviceBacked(1, 192 * 64);
+  ABSL_ASSERT_OK(manager.RegisterPools(
+      {DensePool("nope", 0, 0, 64, 64, /*staging_blocks_per_request=*/16),
+       DensePool("rope", 1, 0, 192, 64, /*staging_blocks_per_request=*/16)},
+      /*staging_leases=*/1));
+  constexpr double kRate = 1024;  // bytes per second
+  manager.SetPoolStagingWaitForTest(absl::Milliseconds(10), kRate);
+  const auto expected = [&](int64_t slots_ahead) {
+    // Page bytes: 64 + 192 = 256.
+    return absl::Milliseconds(10) +
+           absl::Seconds(KVCacheManagerBase::kPoolStagingWaitSlack *
+                         slots_ahead * 256 / kRate);
+  };
+  EXPECT_EQ(manager.PoolStagingWaitBudget(0), expected(0));
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(/*uuid=*/1, 0, Pages(0, 10),
+                                                 absl::Seconds(1)));
+  absl::StatusOr<bool> held = manager.AcquireOrQueuePoolStagingLease(
+      /*uuid=*/2, 0, Pages(10, 12), verdicts.For(2));
+  ABSL_ASSERT_OK(held);
+  EXPECT_FALSE(*held);
+  EXPECT_EQ(manager.PoolStagingWaitBudget(0), expected(10 + 12));
+  EXPECT_EQ(manager.PoolStagingWaitBudget(1), expected(0));
+  manager.CancelPoolStagingWaits(2);
+  ASSERT_TRUE(verdicts.WaitFor(1));
+  EXPECT_THAT(verdicts.got()[0].second,
+              StatusIs(absl::StatusCode::kCancelled));
+}
+
+// A queued request whose leases ahead do not drain within its budget fails
+// by name, on both entry points, and leaves the queue to the next.
+TEST(PoolStagingQueueTest, QueuedRequestFailsWhenTheLeasesAheadDoNotDrain) {
+  Verdicts verdicts;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1, kQueueStride,
+                             /*host_blocks=*/1);
+  RegisterQueuePool(manager, /*leases=*/1);
+  // A budget of about the floor: 50 ms.
+  manager.SetPoolStagingWaitForTest(absl::Milliseconds(50), 1e15);
+
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(/*uuid=*/1, 0, Pages(0, 3000),
+                                                 absl::Seconds(1)));
+  absl::StatusOr<bool> held = manager.AcquireOrQueuePoolStagingLease(
+      /*uuid=*/2, 0, Pages(3000, 2000), verdicts.For(2));
+  ABSL_ASSERT_OK(held);
+  EXPECT_FALSE(*held);
+  ASSERT_TRUE(verdicts.WaitFor(1));
+  EXPECT_THAT(verdicts.got()[0].second,
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("did not drain within its budget")));
+
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(manager.AcquirePoolStagingLease(/*uuid=*/3, 0,
+                                              Pages(3000, 2000),
+                                              absl::Seconds(5)),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("did not drain within its budget")));
+  EXPECT_LT(absl::Now() - start, absl::Seconds(2));
+  // Both left the queue: a request that fits is granted at once.
+  absl::StatusOr<bool> fits = manager.AcquireOrQueuePoolStagingLease(
+      /*uuid=*/4, 0, Pages(3000, 1000), verdicts.For(4));
+  ABSL_ASSERT_OK(fits);
+  EXPECT_TRUE(*fits);
+}
+
+// Cancelling or releasing a uuid ends its queued requests; stopping the
+// manager ends the rest. Each callback runs once.
+TEST(PoolStagingQueueTest, QueuedRequestsEndOnCancelReleaseAndShutdown) {
+  Verdicts verdicts;
+  {
+    StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1,
+                               kQueueStride, /*host_blocks=*/1);
+    RegisterQueuePool(manager, /*leases=*/1);
+    manager.SetPoolStagingWaitForTest(absl::Seconds(30), 1e9);
+    ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(
+        /*uuid=*/1, 0, Pages(0, kMaxRequestPages), absl::Seconds(1)));
+    for (uint64_t uuid : {2, 3, 4}) {
+      absl::StatusOr<bool> held = manager.AcquireOrQueuePoolStagingLease(
+          uuid, 0, Pages(kMaxRequestPages, 10), verdicts.For(uuid));
+      ABSL_ASSERT_OK(held);
+      EXPECT_FALSE(*held);
+    }
+    manager.CancelPoolStagingWaits(2);
+    manager.ReleasePoolStagingLeases(3);
+    ASSERT_TRUE(verdicts.WaitFor(2));
+  }
+  ASSERT_EQ(verdicts.got().size(), 3u);
+  for (const auto& [uuid, status] : verdicts.got()) {
+    EXPECT_THAT(status, StatusIs(absl::StatusCode::kCancelled)) << uuid;
+  }
+  EXPECT_EQ(verdicts.got()[2].first, 4);
+}
+
+// The drain rate is the moving average of drained leases' bytes over the
+// time they were held; a lease released without draining leaves it alone.
+TEST(PoolStagingQueueTest, DrainRateComesFromDrainedLeases) {
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1, kQueueStride,
+                             /*host_blocks=*/1);
+  RegisterQueuePool(manager, /*leases=*/1);
+  manager.SetPoolStagingWaitForTest(absl::Seconds(1), 1000.0);
+
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(/*uuid=*/1, 0,
+                                                 Pages(0, 100),
+                                                 absl::Seconds(1)));
+  absl::SleepFor(absl::Milliseconds(100));
+  manager.ReleasePoolStagingLeases(1, /*drained=*/false);
+  EXPECT_EQ(manager.pool_staging_drain_bytes_per_s(), 1000.0);
+
+  ABSL_ASSERT_OK(manager.AcquirePoolStagingLease(/*uuid=*/2, 0,
+                                                 Pages(0, 100),
+                                                 absl::Seconds(1)));
+  absl::SleepFor(absl::Milliseconds(100));
+  manager.ReleasePoolStagingLeases(2, /*drained=*/true);
+  // 100 slots x 64 B over at least 100 ms: at most 64,000 B/s.
+  EXPECT_LE(manager.pool_staging_drain_bytes_per_s(), 64000.0);
+  EXPECT_GT(manager.pool_staging_drain_bytes_per_s(), 6400.0);
 }
 
 }  // namespace

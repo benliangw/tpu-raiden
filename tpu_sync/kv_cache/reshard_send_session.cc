@@ -192,6 +192,7 @@ absl::Status ReshardSendSession::ExecutePush(
     local_schedule_it = plan_.shard_push_schedules().begin();
   }
 
+  std::map<size_t, std::set<int64_t>> lease_ids_by_storage;
   for (int32_t encoded_pool_idx : plan_.transfer_pool_indices()) {
     const size_t pool_idx = static_cast<size_t>(encoded_pool_idx);
     std::vector<int64_t> pool_src_block_ids(src_block_ids.begin(),
@@ -214,19 +215,80 @@ absl::Status ReshardSendSession::ExecutePush(
         continue;
       }
     }
-    // Bounded host staging: lease one arena slot per source page of this
-    // pool's storage for the transfer before staging its bytes (no-op on
-    // full-mirror storages). Released in SettleLocked.
     if (const kv_cache::PoolSpec* pool_spec = base_->pool(pool_idx);
         pool_spec != nullptr) {
-      absl::Status lease_status = staging_allocator_->AcquirePoolStagingLease(
-          uuid_, pool_spec->storage_index, pool_src_block_ids);
-      if (!lease_status.ok()) {
-        RecordPushCompletion(manager, lease_status);
-        EndOp();
-        return lease_status;
+      lease_ids_by_storage[pool_spec->storage_index].insert(
+          pool_src_block_ids.begin(), pool_src_block_ids.end());
+    }
+    staged_pools_.emplace_back(pool_idx, std::move(pool_src_block_ids));
+  }
+  for (const auto& [storage_index, ids] : lease_ids_by_storage) {
+    lease_plan_.emplace_back(storage_index,
+                             std::vector<int64_t>(ids.begin(), ids.end()));
+  }
+  return LeaseThenStage(manager, /*next_lease=*/0);
+}
+
+absl::Status ReshardSendSession::LeaseThenStage(
+    KVCacheManagerWithTransfer& manager, size_t next_lease) {
+  // Bounded host staging: lease one arena slot per source page on each
+  // storage before staging any bytes (no-op on full-mirror storages).
+  // Storages are leased in ascending order, as every transfer does, so two
+  // transfers never each hold a storage the other waits for. A lease that
+  // does not fit yet queues behind the leases ahead, and this send resumes
+  // from it once it is granted, on the staging thread; this call then
+  // returns OK and the queued request carries the operation ExecutePush
+  // opened. Released in SettleLocked.
+  for (; next_lease < lease_plan_.size(); ++next_lease) {
+    {
+      absl::MutexLock lock(mu_);
+      if (done_ || finalizing_) {
+        break;
       }
     }
+    const auto& [storage_index, block_ids] = lease_plan_[next_lease];
+    absl::StatusOr<bool> held =
+        staging_allocator_->AcquireOrQueuePoolStagingLease(
+            uuid_, storage_index, block_ids,
+            [self = shared_from_this(), &manager,
+             next_lease](absl::Status status) {
+              if (!status.ok()) {
+                self->RecordPushCompletion(manager, status);
+                self->EndOp();
+                return;
+              }
+              self->LeaseThenStage(manager, next_lease + 1).IgnoreError();
+            });
+    if (!held.ok()) {
+      RecordPushCompletion(manager, held.status());
+      EndOp();
+      return held.status();
+    }
+    if (!*held) {
+      return absl::OkStatus();
+    }
+  }
+  return StagePools(manager);
+}
+
+absl::Status ReshardSendSession::StagePools(
+    KVCacheManagerWithTransfer& manager) {
+  bool stopped = false;
+  absl::Status stopped_status;
+  {
+    absl::MutexLock lock(mu_);
+    if (done_ || finalizing_) {
+      stopped = true;
+      stopped_status = status_;
+    }
+  }
+  if (stopped) {
+    // Finished from outside while it waited for staging; nothing was
+    // copied, so ending this operation settles it.
+    EndOp();
+    return stopped_status;
+  }
+  for (const auto& [pool_idx, pool_src_block_ids] : staged_pools_) {
     absl::StatusOr<raiden::PjRtCopyFuture> future = base_->D2hPoolBlocks(
         pool_idx, pool_src_block_ids, /*shard_idx=*/std::nullopt, uuid_);
     if (!future.ok()) {
@@ -357,6 +419,7 @@ void ReshardSendSession::RecordPushCompletion(
       should_unregister = !plan_unregistered_;
     } else if (--remaining_pool_peer_pushes_ == 0) {
       finalizing_ = true;
+      done_pushing_ = true;
       should_unregister = !plan_unregistered_;
     }
     if (should_unregister) plan_unregistered_ = true;
@@ -390,7 +453,11 @@ void ReshardSendSession::Finish(const absl::Status& status) {
   finalizing_ = true;
   if (in_flight_ == 0) {
     SettleLocked();
+    return;
   }
+  // A lease request still queued ends now; its callback, on the staging
+  // thread, ends the operation it carries and so lets the send settle.
+  staging_allocator_->CancelPoolStagingWaits(uuid_);
 }
 
 absl::Status ReshardSendSession::AwaitForDone() {
@@ -432,7 +499,9 @@ void ReshardSendSession::EndOp() {
 void ReshardSendSession::ReleaseLeasesLocked() {
   if (leases_released_) return;
   leases_released_ = true;
-  staging_allocator_->ReleasePoolStagingLeases(uuid_);
+  // Every push completed without error: the leases drained.
+  staging_allocator_->ReleasePoolStagingLeases(
+      uuid_, /*drained=*/done_pushing_ && status_.ok());
 }
 
 void ReshardSendSession::SettleLocked() {

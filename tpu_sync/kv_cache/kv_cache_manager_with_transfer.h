@@ -156,13 +156,25 @@ class StagingBlockAllocator {
   void Shutdown();
 
   // Leases bounded pool staging arena slots for |uuid| on |storage_index| for
-  // |device_block_ids| via |base_|.
+  // |device_block_ids| via |base_|, blocking for at most
+  // KVCacheManagerBase::kPoolStagingMaxBlockingWait.
   absl::Status AcquirePoolStagingLease(
       uint64_t uuid, size_t storage_index,
       absl::Span<const int64_t> device_block_ids);
 
-  // Releases all bounded pool staging leases held by |uuid|.
-  void ReleasePoolStagingLeases(uint64_t uuid);
+  // Leases the same slots without blocking; see
+  // KVCacheManagerBase::AcquireOrQueuePoolStagingLease.
+  absl::StatusOr<bool> AcquireOrQueuePoolStagingLease(
+      uint64_t uuid, size_t storage_index,
+      absl::Span<const int64_t> device_block_ids,
+      kv_cache::KVCacheManagerBase::PoolStagingWaitFn on_done);
+
+  // Ends |uuid|'s queued lease requests with Cancelled.
+  void CancelPoolStagingWaits(uint64_t uuid);
+
+  // Releases all bounded pool staging leases held by |uuid|; |drained| says
+  // the transfer moved all its bytes.
+  void ReleasePoolStagingLeases(uint64_t uuid, bool drained = false);
 
   size_t num_free_slots() const;
   absl::Span<const int> slot_blocks(int64_t slot_idx) const;

@@ -602,6 +602,11 @@ class StagedRecvManager : public KVCacheManagerWithTransfer {
     auto it = active_pool_reshard_recvs_.find(uuid);
     return it == active_pool_reshard_recvs_.end() ? nullptr : it->second;
   }
+  std::shared_ptr<ReshardSendSession> SendSession(uint64_t uuid) {
+    absl::MutexLock lock(mu_);
+    auto it = active_pool_reshard_sends_.find(uuid);
+    return it == active_pool_reshard_sends_.end() ? nullptr : it->second;
+  }
   using KVCacheManagerWithTransfer::PoolReshardRegisterRecv;
 };
 
@@ -1028,6 +1033,116 @@ TEST(PoolReshardRecvTest, UnpacedUploadNeverReachesThePacer) {
   EXPECT_TRUE(session->Done());
   EXPECT_TRUE(session->GetStatus().ok());
   EXPECT_TRUE(pieces.issued().empty());
+}
+
+
+// ---- Sends whose staging lease queues ---------------------------------------
+
+// A transfer that holds three of the four slots on every staged storage and
+// never drains until the test releases it, so a send of kGlmPages (two
+// slots a storage) does not fit.
+constexpr uint64_t kStagingBlocker = 99;
+
+void FillStagingButOneSlot(StagedRecvManager& manager) {
+  for (size_t storage = 0; storage < kGlmStorages; ++storage) {
+    ASSERT_TRUE(manager.base()
+                    ->AcquirePoolStagingLease(kStagingBlocker, storage,
+                                              std::vector<int64_t>{10, 11, 12},
+                                              absl::Seconds(1))
+                    .ok());
+  }
+}
+
+bool WaitSendDone(ReshardSendSession& session) {
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (!session.Done()) {
+    if (absl::Now() > deadline) return false;
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  return true;
+}
+
+// The send is accepted at once instead of holding the caller (the worker
+// RPC) while the leases ahead drain, and it goes on to stage and push once
+// they do. No peer listens at the plan's destination, so the push fails;
+// that failure comes after staging, and is not a staging failure.
+TEST(PoolReshardSendTest, QueuedSendIsAcceptedAndResumesWhenStagingDrains) {
+  StagedRecvManager manager(kGlmStorages, kStagedStride, kStagedBlocks);
+  ASSERT_TRUE(RegisterGlmPools(manager).ok());
+  manager.base()->SetPoolStagingWaitForTest(absl::Seconds(30), 1e9);
+  FillStagingButOneSlot(manager);
+
+  const absl::Time start = absl::Now();
+  const absl::Status push =
+      manager.PoolReshardPush(GlmPlan(4201, {0, 1, 2}), GlmChipBlocks());
+  EXPECT_TRUE(push.ok()) << push;
+  EXPECT_LT(absl::Now() - start, absl::Seconds(1));
+  std::shared_ptr<ReshardSendSession> session = manager.SendSession(4201);
+  ASSERT_NE(session, nullptr);
+  absl::SleepFor(absl::Milliseconds(100));
+  EXPECT_FALSE(session->Done());
+  EXPECT_THAT(FreeStagingSlots(manager), ElementsAre(1, 1, 1, 1, 1));
+
+  manager.base()->ReleasePoolStagingLeases(kStagingBlocker);
+  ASSERT_TRUE(WaitSendDone(*session));
+  EXPECT_FALSE(session->GetStatus().ok());
+  EXPECT_THAT(std::string(session->GetStatus().message()),
+              ::testing::Not(::testing::HasSubstr("pool staging")))
+      << session->GetStatus();
+  EXPECT_THAT(FreeStagingSlots(manager),
+              ElementsAre(kStagedSlots, kStagedSlots, kStagedSlots,
+                          kStagedSlots, kStagedSlots));
+}
+
+// A queued send past its deadline is failed by the sweep without ever
+// holding a slot, and slots freed later go to nobody on its behalf.
+TEST(PoolReshardSendTest, QueuedSendPastItsDeadlineFailsWithoutItsLease) {
+  StagedRecvManager manager(kGlmStorages, kStagedStride, kStagedBlocks,
+                            /*timeout_s=*/0.2);
+  ASSERT_TRUE(RegisterGlmPools(manager).ok());
+  manager.base()->SetPoolStagingWaitForTest(absl::Seconds(30), 1e9);
+  FillStagingButOneSlot(manager);
+  ASSERT_TRUE(manager.PoolReshardPush(GlmPlan(4202, {0, 1, 2}), GlmChipBlocks())
+                  .ok());
+  absl::SleepFor(absl::Milliseconds(300));
+
+  bool failed = false;
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (!failed && absl::Now() < deadline) {
+    const auto [done_sending, done_recving, failed_recving] =
+        manager.CompleteReadRaw();
+    EXPECT_THAT(done_sending, IsEmpty());
+    for (const std::string& req_id : failed_recving) {
+      failed = failed || req_id == "pool_reshard_req_4202";
+    }
+    absl::SleepFor(absl::Milliseconds(5));
+  }
+  EXPECT_TRUE(failed);
+  EXPECT_EQ(manager.SendSession(4202), nullptr);
+  EXPECT_THAT(FreeStagingSlots(manager), ElementsAre(1, 1, 1, 1, 1));
+  manager.base()->ReleasePoolStagingLeases(kStagingBlocker);
+  EXPECT_THAT(FreeStagingSlots(manager),
+              ElementsAre(kStagedSlots, kStagedSlots, kStagedSlots,
+                          kStagedSlots, kStagedSlots));
+}
+
+// Tearing the manager down with a send queued ends the send instead of
+// waiting on staging that never drains.
+TEST(PoolReshardSendTest, ManagerStopsWithASendQueued) {
+  std::shared_ptr<ReshardSendSession> session;
+  {
+    StagedRecvManager manager(kGlmStorages, kStagedStride, kStagedBlocks);
+    ASSERT_TRUE(RegisterGlmPools(manager).ok());
+    manager.base()->SetPoolStagingWaitForTest(absl::Seconds(30), 1e9);
+    FillStagingButOneSlot(manager);
+    ASSERT_TRUE(
+        manager.PoolReshardPush(GlmPlan(4203, {0, 1, 2}), GlmChipBlocks())
+            .ok());
+    session = manager.SendSession(4203);
+    ASSERT_NE(session, nullptr);
+  }
+  EXPECT_TRUE(session->Done());
+  EXPECT_EQ(session->GetStatus().code(), absl::StatusCode::kCancelled);
 }
 
 }  // namespace

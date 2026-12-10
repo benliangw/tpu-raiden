@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -639,14 +640,48 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
                              int64_t staging_leases);
 
   // Leases staging slots on `storage_idx` for `block_ids` under `uuid`
-  // (device block ids; ids already leased by this uuid are no-ops). Waits up
-  // to `timeout` for slots held by other uuids, then fails ResourceExhausted.
-  // No-op for storages that are not bounded.
+  // (device block ids; ids already leased by this uuid are no-ops), blocking
+  // the calling thread until the lease is held. Requests on one storage are
+  // served in arrival order, except that a uuid growing a lease it already
+  // holds there goes first. A request waits for the leases ahead of it to
+  // drain for at most PoolStagingWaitBudget (priced from their bytes) and
+  // never longer than `max_wait`, then fails ResourceExhausted. A request
+  // that can never fit (with what the uuid already holds there, more slots
+  // than the arena) fails at once. No-op for storages that are not bounded.
   absl::Status AcquirePoolStagingLease(uint64_t uuid, size_t storage_idx,
                                        absl::Span<const int64_t> block_ids,
-                                       absl::Duration timeout);
-  // Releases every storage's lease held by `uuid` (no-op if none).
-  void ReleasePoolStagingLeases(uint64_t uuid);
+                                       absl::Duration max_wait);
+  // Called once with the verdict of a queued lease request.
+  using PoolStagingWaitFn = absl::AnyInvocable<void(absl::Status) &&>;
+  // The same arrival-order lease without blocking. Returns true when the
+  // lease is held on return, and false when the request queued behind the
+  // leases ahead: `on_done` then runs once on the staging thread, with OK
+  // once the lease is held, or with the error that ended the wait (the
+  // budget ran out, CancelPoolStagingWaits, ReleasePoolStagingLeases). It
+  // never runs when the call returns true or an error, and never on the
+  // caller's stack.
+  absl::StatusOr<bool> AcquireOrQueuePoolStagingLease(
+      uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids,
+      PoolStagingWaitFn on_done);
+  // Ends `uuid`'s queued lease requests with Cancelled.
+  void CancelPoolStagingWaits(uint64_t uuid);
+  // Releases every storage's lease held by `uuid` (no-op if none) and ends
+  // its queued requests with Cancelled. `drained` says the transfer moved
+  // all its bytes, so the lease's hold time samples the drain rate.
+  void ReleasePoolStagingLeases(uint64_t uuid, bool drained = false);
+  // How long a request queued on `storage_idx` now may wait: floor +
+  // kPoolStagingWaitSlack x (bytes of the leases ahead) / drain rate. The
+  // leases ahead are the slots held there plus the slots the queued requests
+  // ask for, each slot priced at one page of every bounded storage. Zero for
+  // storages that are not bounded.
+  absl::Duration PoolStagingWaitBudget(size_t storage_idx) const;
+  // Bytes per second one lease drains at: the moving average over released
+  // leases of (bytes they held) / (time they were held), seeded from
+  // RAIDEN_POOL_STAGING_DRAIN_BYTES_PER_S until the first release.
+  double pool_staging_drain_bytes_per_s() const;
+  // Overrides the wait floor and the drain rate (tests).
+  void SetPoolStagingWaitForTest(absl::Duration floor,
+                                 double drain_bytes_per_s);
   // True when storage_idx's host mirror is a bounded staging arena.
   bool PoolStorageStagingBounded(size_t storage_idx) const;
   // Host bytes held by pool staging arenas / full mirrors, and a one-line
@@ -662,10 +697,12 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   };
   std::vector<PoolStagingStorageSummary> PoolStagingSummary() const;
   int64_t pool_staging_leases() const { return pool_staging_leases_; }
-  // Lease wait bound (RAIDEN_POOL_STAGING_LEASE_TIMEOUT_MS, default 10 s).
-  absl::Duration pool_staging_lease_timeout() const {
-    return pool_staging_lease_timeout_;
-  }
+  // Bound on a blocking lease wait. Such a wait holds its caller's RPC
+  // thread, and the reshard coordinator gives a worker RPC 60 s.
+  static constexpr absl::Duration kPoolStagingMaxBlockingWait =
+      absl::Seconds(50);
+  // Margin on the priced drain time of the leases ahead of a queued request.
+  static constexpr double kPoolStagingWaitSlack = 2.0;
 
   absl::StatusOr<PoolBlockRef> GetPoolBlockRef(size_t pool_idx,
                                                size_t shard_idx,
@@ -1024,6 +1061,20 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   struct PoolStagingLease {
     absl::flat_hash_map<int64_t, int32_t> slot_by_block;
     std::vector<int32_t> slots;
+    // When the uuid first held slots on this storage.
+    absl::Time granted_at;
+  };
+  // A lease request queued behind the leases ahead of it.
+  struct PoolStagingWaiter {
+    uint64_t uuid = 0;
+    std::vector<int64_t> missing;
+    absl::Time queued_at;
+    absl::Time deadline;
+    // Set for a request queued by AcquireOrQueuePoolStagingLease.
+    PoolStagingWaitFn on_done;
+    // Set once the request has left the queue, with its verdict.
+    bool resolved = false;
+    absl::Status outcome;
   };
   struct PoolStagingStorage {
     bool bounded = false;
@@ -1033,16 +1084,72 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
     std::vector<int32_t> free_slots;
     absl::flat_hash_map<uint64_t, std::shared_ptr<const PoolStagingLease>>
         leases;
+    // Queued requests in the order they are served.
+    std::deque<std::shared_ptr<PoolStagingWaiter>> waiters;
   };
   mutable absl::Mutex staging_mu_;
   absl::CondVar staging_cv_ ABSL_GUARDED_BY(staging_mu_);
   std::vector<PoolStagingStorage> pool_staging_ ABSL_GUARDED_BY(staging_mu_);
   int64_t pool_staging_leases_ = 0;
-  absl::Duration pool_staging_lease_timeout_ = absl::Seconds(10);
+  // Bytes one page stages across every bounded storage.
+  int64_t pool_staging_page_bytes_ ABSL_GUARDED_BY(staging_mu_) = 0;
+  absl::Duration pool_staging_wait_floor_ ABSL_GUARDED_BY(staging_mu_) =
+      absl::Seconds(10);
+  double pool_staging_drain_bytes_per_s_ ABSL_GUARDED_BY(staging_mu_) =
+      128.0 * 1024 * 1024;
+  bool pool_staging_drain_measured_ ABSL_GUARDED_BY(staging_mu_) = false;
+  // Verdicts of queued requests whose callbacks the staging thread runs.
+  std::vector<std::pair<PoolStagingWaitFn, absl::Status>> staging_ready_
+      ABSL_GUARDED_BY(staging_mu_);
+  bool staging_thread_stop_ ABSL_GUARDED_BY(staging_mu_) = false;
+  std::thread staging_thread_ ABSL_GUARDED_BY(staging_mu_);
   // Sizes and allocates the arenas/mirrors for `pools` (called by
   // RegisterPools once the pool table validated).
   absl::Status ConfigurePoolStaging(const std::vector<PoolSpec>& pools,
                                     int64_t staging_leases);
+  // Validates a request and returns the ids `uuid` does not hold yet on
+  // `storage_idx` (empty when there is nothing to lease).
+  absl::StatusOr<std::vector<int64_t>> PoolStagingMissingLocked(
+      uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(staging_mu_);
+  // Leases `missing` to `uuid` when the slots are free.
+  bool GrantPoolStagingLocked(PoolStagingStorage& st, uint64_t uuid,
+                              absl::Span<const int64_t> missing)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(staging_mu_);
+  // Grants the lease at once when the request may go now, or queues it
+  // (first for a uuid growing a lease it holds) with its deadline and
+  // returns it, taking `*on_done` (nullptr for a blocking request) only
+  // then. nullptr when the lease is held on return.
+  absl::StatusOr<std::shared_ptr<PoolStagingWaiter>> GrantOrQueuePoolStaging(
+      uint64_t uuid, size_t storage_idx, absl::Span<const int64_t> block_ids,
+      absl::Duration max_wait, PoolStagingWaitFn* on_done)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(staging_mu_);
+  // Serves `storage_idx`'s queue in order while its head fits.
+  void ServePoolStagingQueueLocked(size_t storage_idx)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(staging_mu_);
+  // Takes a still-queued `waiter` off its queue with `outcome`, then serves
+  // the queue (the requests behind it may fit).
+  void ResolvePoolStagingWaiterLocked(
+      size_t storage_idx, const std::shared_ptr<PoolStagingWaiter>& waiter,
+      absl::Status outcome) ABSL_EXCLUSIVE_LOCKS_REQUIRED(staging_mu_);
+  // Hands a request's verdict to its blocked caller or its callback.
+  void SettlePoolStagingWaiterLocked(PoolStagingWaiter& waiter,
+                                     absl::Status outcome)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(staging_mu_);
+  // Ends every queued request of `uuid` with Cancelled.
+  void CancelPoolStagingWaitsLocked(uint64_t uuid)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(staging_mu_);
+  absl::Duration PoolStagingWaitBudgetLocked(const PoolStagingStorage& st,
+                                             int64_t queued_slots_ahead) const
+      ABSL_SHARED_LOCKS_REQUIRED(staging_mu_);
+  absl::Status PoolStagingWaitExpired(size_t storage_idx,
+                                      const PoolStagingStorage& st,
+                                      const PoolStagingWaiter& waiter) const
+      ABSL_SHARED_LOCKS_REQUIRED(staging_mu_);
+  // Runs queued requests' callbacks and ends the non-blocking requests whose
+  // budget ran out; started by the first such request that queues.
+  void PoolStagingLoop();
+  void StopPoolStagingThread();
   // Snapshot of uuid's lease on storage_idx (nullptr if none / unbounded).
   std::shared_ptr<const PoolStagingLease> PoolStagingLeaseSnapshot(
       size_t storage_idx, uint64_t uuid) const;

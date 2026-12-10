@@ -446,7 +446,9 @@ absl::Status ReshardReceiveSession::AcquireStagingLeases(
 void ReshardReceiveSession::ReleaseStagingLocked() {
   if (staging_released_) return;
   staging_released_ = true;
-  staging_allocator_->ReleasePoolStagingLeases(uuid_);
+  // A receive that finished without error landed every byte it leased for.
+  staging_allocator_->ReleasePoolStagingLeases(
+      uuid_, /*drained=*/draining_ && status_.ok());
 }
 
 void ReshardReceiveSession::ReleaseStaging() {
