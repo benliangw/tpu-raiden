@@ -51,7 +51,10 @@ def raiden_framework_wheel(
         distribution = distribution,
         homepage = "https://github.com/google/tpu-raiden",
         license = "Apache 2.0",
-        platform = "manylinux_2_31_x86_64",
+        platform = select({
+            "@platforms//cpu:aarch64": "manylinux_2_31_aarch64",
+            "//conditions:default": "manylinux_2_31_x86_64",
+        }),
         python_requires = ">=3.12",
         python_tag = "cp312",
         requires = requires,

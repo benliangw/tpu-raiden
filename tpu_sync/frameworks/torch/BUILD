@@ -19,6 +19,11 @@ load("//tpu_sync/core:header_only_cc_info.bzl", "header_only_cc_info")
 
 package(default_visibility = ["//visibility:public"])
 
+_X86_MARCH_COPTS = select({
+    "@platforms//cpu:x86_64": ["-march=x86-64-v2"],
+    "//conditions:default": [],
+})
+
 config_setting(
     name = "wheel_build",
     values = {"define": "raiden_wheel_build=true"},
@@ -46,8 +51,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
@@ -85,8 +89,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
@@ -109,8 +112,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
@@ -168,8 +170,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
@@ -207,8 +208,7 @@ nanobind_extension(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
@@ -246,8 +246,7 @@ nanobind_extension(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
@@ -274,8 +273,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
@@ -306,8 +304,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
@@ -341,8 +338,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
@@ -375,8 +371,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
     deps = [
         "@torch_tpu//shims/torch:aten_headers",
@@ -395,8 +390,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
     deps = [
         ":torch_tpu_utils_mock",
@@ -415,8 +409,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
@@ -452,8 +445,7 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [

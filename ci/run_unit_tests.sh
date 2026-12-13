@@ -92,8 +92,12 @@ BAZEL_VERSION="$(tr -d '\r\n ' < .bazelversion)"
 # server without triggering a JVM server restart.
 BAZEL_BIN="/tmp/bazel-bootstrap-${BAZEL_VERSION}"
 if [[ ! -x "${BAZEL_BIN}" ]]; then
+  case "$(uname -m)" in
+    aarch64 | arm64) BAZEL_ARCH=arm64 ;;
+    *) BAZEL_ARCH=x86_64 ;;
+  esac
   wget -qO "${BAZEL_BIN}" \
-    "https://storage.googleapis.com/bazel/${BAZEL_VERSION}/release/bazel-${BAZEL_VERSION}-linux-x86_64"
+    "https://storage.googleapis.com/bazel/${BAZEL_VERSION}/release/bazel-${BAZEL_VERSION}-linux-${BAZEL_ARCH}"
   chmod +x "${BAZEL_BIN}"
 fi
 "${BAZEL_BIN}" --version

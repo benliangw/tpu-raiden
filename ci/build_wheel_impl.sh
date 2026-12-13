@@ -88,6 +88,23 @@ EXTRA_BAZEL_FLAGS="${EXTRA_BAZEL_FLAGS:-}"
 export TORCH_TPU_INDEX_URL="${TORCH_TPU_INDEX_URL:-https://us-python.pkg.dev/ml-oss-artifacts-transient/torch-tpu-virtual-registry/simple/}"
 echo "WHEEL_VERSION_EXTRAS: ${WHEEL_VERSION_EXTRAS}"
 
+# The build reads torch and torch_tpu through `python3` and `pip`, and the
+# extensions are cp312. The x86 ml-build image's python3 is 3.12; the arm64
+# one defaults to 3.11 with a pip for 3.10, so point both names at 3.12 there.
+if [[ "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" != "3.12" ]]; then
+  if ! command -v python3.12 > /dev/null; then
+    echo "ERROR: python3 is not 3.12 and no python3.12 is installed" >&2
+    exit 1
+  fi
+  PY312_SHIM_DIR="$(mktemp -d)"
+  ln -s "$(command -v python3.12)" "${PY312_SHIM_DIR}/python3"
+  printf '#!/bin/sh\nexec %s -m pip "$@"\n' "$(command -v python3.12)" > "${PY312_SHIM_DIR}/pip"
+  chmod +x "${PY312_SHIM_DIR}/pip"
+  export PATH="${PY312_SHIM_DIR}:${PATH}"
+  hash -r
+fi
+python3 --version
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq wget gnupg ca-certificates patchelf patch >/dev/null
@@ -135,6 +152,11 @@ if [[ "${BUILD_MODE}" == "torch" ]]; then
   if [[ -n "${TORCH_TPU_CHECKOUT:-}" ]]; then
     echo "Building against the torch_tpu checkout at ${TORCH_TPU_CHECKOUT}"
     export TORCH_TPU_MODULE_PATH="${TORCH_TPU_CHECKOUT}"
+  elif [[ -n "${TORCH_TPU_WHEEL_FILE:-}" ]]; then
+    # Only the wheel's header and XLA pin are read, as for the registry wheel.
+    echo "Installing torch_tpu from ${TORCH_TPU_WHEEL_FILE}"
+    pip install --no-input --no-deps "${TORCH_TPU_WHEEL_FILE}"
+    export TORCH_DEVICE_BACKEND_AUTOLOAD=0
   else
     # The torch_tpu wheel this build pairs with: its torch_tpu/include/ holds
     # the API header and the XLA pin the extension compiles against. Only

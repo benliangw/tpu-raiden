@@ -67,7 +67,13 @@ WHEEL_DIR="${KOKORO_ARTIFACTS_DIR:-${HOME}/raiden_artifacts}/dist"
 CACHE_DIR="${RAIDEN_CONTAINER_CACHE:-${HOME}/.bazel_cache_container}"
 mkdir -p "${WHEEL_DIR}" "${REPO_ROOT}/dist" "${CACHE_DIR}"
 
-CONTAINER_IMAGE="us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest"
+# The build runs natively: an aarch64 host builds an aarch64 wheel in the arm64
+# twin of the ml-build image (same Ubuntu 22.04 and glibc 2.35).
+case "$(uname -m)" in
+  aarch64 | arm64) DEFAULT_IMAGE_NAME=ml-build-arm64 ;;
+  *) DEFAULT_IMAGE_NAME=ml-build ;;
+esac
+CONTAINER_IMAGE="${RAIDEN_BUILD_IMAGE:-us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/${DEFAULT_IMAGE_NAME}:latest}"
 echo "===> Pulling ${CONTAINER_IMAGE}..."
 docker pull "${CONTAINER_IMAGE}"
 
@@ -76,6 +82,19 @@ DOCKER_MOUNTS=(
   -v "${CACHE_DIR}:/cache"
 )
 DOCKER_ENV=()
+# TORCH_TPU_WHEEL names a local torch_tpu wheel file to build the torch wheel
+# against, in place of the registry wheel torch_tpu.version names (for a
+# torch_tpu build the registry does not carry, such as an aarch64 one).
+TORCH_TPU_WHEEL="${TORCH_TPU_WHEEL:-}"
+if [[ "${BUILD_MODE}" == "torch" && -n "${TORCH_TPU_WHEEL}" ]]; then
+  if [[ ! -f "${TORCH_TPU_WHEEL}" ]]; then
+    echo "ERROR: TORCH_TPU_WHEEL=${TORCH_TPU_WHEEL} is not a file" >&2
+    exit 1
+  fi
+  TORCH_TPU_WHEEL="$(cd "$(dirname "${TORCH_TPU_WHEEL}")" && pwd)/$(basename "${TORCH_TPU_WHEEL}")"
+  DOCKER_MOUNTS+=(-v "$(dirname "${TORCH_TPU_WHEEL}"):/torch_tpu_wheel:ro")
+  DOCKER_ENV+=(-e "TORCH_TPU_WHEEL_FILE=/torch_tpu_wheel/$(basename "${TORCH_TPU_WHEEL}")")
+fi
 if [[ "${BUILD_MODE}" == "torch" && -n "${TORCH_TPU_SRC}" ]]; then
   if [[ ! -f "${TORCH_TPU_SRC}/MODULE.bazel" ]]; then
     echo "ERROR: TORCH_TPU_SRC=${TORCH_TPU_SRC} is not a torch_tpu checkout" >&2

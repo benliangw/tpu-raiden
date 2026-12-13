@@ -85,7 +85,7 @@ CLANG_BIN="$(command -v clang-18 || true)"
 if [[ -n "${CLANG_BIN}" ]] &&
   ! echo '#include <algorithm>' | "${CLANG_BIN}" -x c++ -fsyntax-only - 2> /dev/null; then
   for gcc_version in $(ls -1 /usr/include/c++ 2> /dev/null | sort -rV); do
-    gcc_dir="/usr/lib/gcc/x86_64-linux-gnu/${gcc_version}"
+    gcc_dir="/usr/lib/gcc/$(uname -m)-linux-gnu/${gcc_version}"
     if [[ -d "${gcc_dir}" ]] &&
       echo '#include <algorithm>' |
       "${CLANG_BIN}" -x c++ "--gcc-install-dir=${gcc_dir}" -fsyntax-only - 2> /dev/null; then
