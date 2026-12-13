@@ -96,7 +96,10 @@ if [[ "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" != "3.
     echo "ERROR: python3 is not 3.12 and no python3.12 is installed" >&2
     exit 1
   fi
-  PY312_SHIM_DIR="$(mktemp -d)"
+  # A fixed path: PATH reaches the action keys, so a fresh directory per run
+  # would miss the bazel cache on every action.
+  PY312_SHIM_DIR=/tmp/raiden_py312_shim
+  rm -rf "${PY312_SHIM_DIR}" && mkdir -p "${PY312_SHIM_DIR}"
   ln -s "$(command -v python3.12)" "${PY312_SHIM_DIR}/python3"
   printf '#!/bin/sh\nexec %s -m pip "$@"\n' "$(command -v python3.12)" > "${PY312_SHIM_DIR}/pip"
   chmod +x "${PY312_SHIM_DIR}/pip"
